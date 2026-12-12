@@ -65,11 +65,17 @@ internal static class SelfTest
         Section("TPS denominator: union of model windows, tool time excluded");
         RunIntervalUnion(stdout);
 
+        Section("tool argument generation vs tool execution");
+        RunToolTiming();
+
         Section("metric strictness and formatting");
         RunMetricRules(stdout);
 
         Section("TPS state machine");
         RunStateMachine(stdout);
+
+        Section("TPS recovery after switching back to a long turn");
+        RunSwitchRecovery();
 
         Section("overlay presentation: transparency, shadow, position model");
         RunOverlayPresentation(stdout);
@@ -422,7 +428,7 @@ internal static class SelfTest
             afterA.ObserveLine(lines[index]);
         }
 
-        Check("turn A: TPS is exact", afterA.Tps.SmoothedTps, 200.0, 1e-9);
+        Check("turn A: TPS is exact", afterA.Tps.DisplayTps, 200.0, 1e-9);
         Check("turn A: LastTurnTps retained", afterA.Tps.LastTurnTps, 200.0, 1e-9);
         Check("turn A: denominator is 4000+3000 = 7000 ms", afterA.Tps.MergedModelElapsedMs, 7000L);
         Check("turn A: 5000 ms CommandExecution NOT in the denominator",
@@ -440,7 +446,7 @@ internal static class SelfTest
             state.ObserveLine(line);
         }
 
-        Check("turn B: TPS is exact", state.Tps.SmoothedTps, 100.0, 1e-9);
+        Check("turn B: TPS is exact", state.Tps.DisplayTps, 100.0, 1e-9);
         Check("turn B: LastTurnTps retained after the turn ends", state.Tps.LastTurnTps, 100.0, 1e-9);
         Check("completed turn keeps its value on the strip", state.Tps.DisplayTps, 100.0, 1e-9);
         Check("state machine reports completed", state.Tps.StateDescription, "completed");
@@ -557,7 +563,7 @@ internal static class SelfTest
         perResponse.ObserveLine(TokenCount(10_000, 9_000, 500));
         perResponse.ObserveLine(TaskComplete("turn-dc"));
         Check("7) the same response via both carriers is counted once", perResponse.Tps.TurnOutputTokens, 500L);
-        Check("7) TPS stays 500 tokens / 4000 ms", perResponse.Tps.SmoothedTps, 125.0, 1e-9);
+        Check("7) TPS stays 500 tokens / 4000 ms", perResponse.Tps.DisplayTps, 125.0, 1e-9);
 
         // 8. turn_token_usage that equals thread_token_usage is the CONVERSATION total, not a turn
         //    total. It must never reach the numerator. (Measured on Codex 26.928.3736.0.)
@@ -568,7 +574,34 @@ internal static class SelfTest
         turnEqualsThread.ObserveLine(TaskComplete("turn-te"));
         Check("8) thread-sized turn_token_usage is not used as the turn numerator",
             turnEqualsThread.Tps.TurnOutputTokens, 900L);
-        Check("8) TPS stays 900 tokens / 2000 ms", turnEqualsThread.Tps.SmoothedTps, 450.0, 1e-9);
+        Check("8) TPS stays 900 tokens / 2000 ms", turnEqualsThread.Tps.DisplayTps, 450.0, 1e-9);
+
+        // The two counters can have different offsets, even though their per-response usage agrees.
+        var diverging = new RolloutStreamState();
+        diverging.ObserveLine(UsageRecordWithKey(30_000, 20_000, 14_920, "previous", "previous"));
+        diverging.ObserveLine(TokenCount(10_000, 8_000, 200));
+        diverging.ObserveLine(TaskStarted("diverging"));
+        diverging.ObserveLine(ItemCompleted("diverging", "Reasoning", 1000, 5000));
+        diverging.ObserveLine(ResponseUsage("diverging", "one", 15_130, 210));
+        Check("9) first carrier does not add the 14720-token offset", diverging.Tps.DisplayTps, 52.5, 1e-9);
+        diverging.ObserveLine(CountUsage(410, 210));
+        Check("9) the duplicate response does not change TPS", diverging.Tps.DisplayTps, 52.5, 1e-9);
+        Check("9) the duplicate does not create another sample", diverging.Tps.SampleCount, 1);
+        diverging.ObserveLine(ItemCompleted("diverging", "AgentMessage", 9000, 13000));
+        diverging.ObserveLine(CountUsage(620, 210));
+        diverging.ObserveLine(ResponseUsage("diverging", "two", 15_340, 210));
+        Check("9) two responses with identical usage values still advance the counter",
+            diverging.Tps.TurnOutputTokens, 420L);
+        Check("9) carrier arrival order does not matter", diverging.Tps.DisplayTps, 52.5, 1e-9);
+
+        var cumulativeOnly = new RolloutStreamState();
+        cumulativeOnly.ObserveLine(ResponseUsage("old", "old", 15_000, 0));
+        cumulativeOnly.ObserveLine(CountUsage(200, 0));
+        cumulativeOnly.ObserveLine(TaskStarted("cumulative-only"));
+        cumulativeOnly.ObserveLine(ItemCompleted("cumulative-only", "Reasoning", 1000, 5000));
+        cumulativeOnly.ObserveLine(ResponseUsage("cumulative-only", "new", 15_200, 0));
+        cumulativeOnly.ObserveLine(CountUsage(400, 0));
+        Check("10) fallback cumulative deltas also stay in their own carrier", cumulativeOnly.Tps.DisplayTps, 50, 1e-9);
     }
 
     // ---------------------------------------------------------- interval union
@@ -588,7 +621,7 @@ internal static class SelfTest
         Check("overlapping windows union to 10000 ms (a sum would give 11000)",
             overlapping.Tps.MergedModelElapsedMs, 10_000L);
         Check("overlapping windows collapse to one interval", overlapping.Tps.ModelIntervals.Count, 1);
-        Check("TPS uses the union", overlapping.Tps.SmoothedTps, 100.0, 1e-9);
+        Check("TPS uses the union", overlapping.Tps.DisplayTps, 100.0, 1e-9);
 
         // A tool item that overlaps the model windows must not change the union at all.
         var withTool = new RolloutStreamState();
@@ -604,7 +637,7 @@ internal static class SelfTest
             outputTokens: 1_000);
         Check("tool windows do not extend the model union", withTool.Tps.MergedModelElapsedMs, 10_000L);
         Check("tool windows do not create intervals", withTool.Tps.ModelIntervals.Count, 1);
-        Check("TPS unchanged by tool time", withTool.Tps.SmoothedTps, 100.0, 1e-9);
+        Check("TPS unchanged by tool time", withTool.Tps.DisplayTps, 100.0, 1e-9);
 
         // Disjoint windows must still be summed end to end.
         var disjoint = new RolloutStreamState();
@@ -618,7 +651,7 @@ internal static class SelfTest
             outputTokens: 800);
         Check("disjoint windows union to 10000 ms", disjoint.Tps.MergedModelElapsedMs, 10_000L);
         Check("disjoint windows stay two intervals", disjoint.Tps.ModelIntervals.Count, 2);
-        Check("TPS across disjoint windows", disjoint.Tps.SmoothedTps, 80.0, 1e-9);
+        Check("TPS across disjoint windows", disjoint.Tps.DisplayTps, 80.0, 1e-9);
 
         // Adjacent windows merge too (touching endpoints are one continuous span).
         var adjacent = new RolloutStreamState();
@@ -636,10 +669,84 @@ internal static class SelfTest
         stdout.WriteLine("      (a naive sum of durations would have reported 11000 ms / 90.9 tok/s above)");
     }
 
+    // ------------------------------------------------------------ tool timing
+
+    private static void RunToolTiming()
+    {
+        static string Response(string kind, long end, double? created, string turn = "one") =>
+            JsonSerializer.Serialize(new
+            {
+                type = "response_item",
+                timestamp = DateTimeOffset.FromUnixTimeMilliseconds(end),
+                payload = new
+                {
+                    type = kind,
+                    internal_chat_message_metadata_passthrough = new { turn_id = turn, create_time = created }
+                }
+            });
+
+        var state = new RolloutStreamState();
+        state.ObserveLine(TaskStarted("one"));
+        state.ObserveLine(ItemCompleted("one", "AgentMessage", 1000, 2100));
+        state.ObserveLine(Response("custom_tool_call", 3000, 2.0));
+        state.ObserveLine(UsageRecordWithKey(1000, 200, 120, "one", "a"));
+        Check("estimated timing is marked", state.Tps.HasEstimatedTiming, true);
+        Check("estimated rate vs held value", MetricFormat.FormatTps(63.7, false, true), "≈64");
+        Check("a held estimate uses one prefix", MetricFormat.FormatTps(63.7, true, true), "~64");
+        Check("tool arguments overlap text only once", state.Tps.MergedModelElapsedMs, 2000L);
+        Check("first response counts all output", state.Tps.DisplayTps, 60, 1e-9);
+        state.ObserveLine(ItemCompleted("one", "CommandExecution", 3000, 30000));
+        state.ObserveLine(Response("custom_tool_call_output", 30000, 3.0));
+        state.ObserveLine(Response("function_call", 33750, 30.75));
+        Check("pending call holds the previous measurement", state.Tps.DisplayTps, 60, 1e-9);
+        state.ObserveLine(UsageRecordWithKey(2000, 500, 330, "one", "b"));
+        state.ObserveLine(TokenCount(2000, 500, 330));
+        Check("tool-only response extends model time, not by the wait", state.Tps.MergedModelElapsedMs, 5000L);
+        Check("cumulative output over matching generation time", state.Tps.DisplayTps, 90, 1e-9);
+        Check("one measurement per new usage", state.Tps.SampleCount, 2L);
+        state.ObserveLine(Response("function_call", 35000, 34.0, "foreign"));
+        state.ObserveLine(Response("function_call_output", 40000, null));
+        state.ObserveLine(Response("function_call", 41000, null));
+        state.ObserveLine(UsageRecordWithKey(3000, 800, 150, "one", "c"));
+        Check("missing creation time starts after the previous result", state.Tps.MergedModelElapsedMs, 6000L);
+        Check("fallback includes the call's tokens", state.Tps.DisplayTps, 100, 1e-9);
+        state.ObserveLine(TaskComplete("one"));
+        Check("completed turn keeps the ratio", state.Tps.LastTurnTps, 100, 1e-9);
+        state.ObserveLine(TaskStarted("two"));
+        state.ObserveLine(Response("custom_tool_call", 50000, 48.0, "two"));
+        state.ObserveLine(UsageRecordWithKey(100, 0, 140, "two", "d"));
+        Check("a tool-only turn has its own rate", state.Tps.DisplayTps, 70, 1e-9);
+        state.ObserveLine(TaskStarted("three"));
+        state.ObserveLine(Response("function_call", 60000, null, "three"));
+        state.ObserveLine(UsageRecordWithKey(200, 0, 400, "three", "e"));
+        Check("no timing edge must not borrow another turn", state.Tps.DisplayTps is null, true);
+        state.ObserveLine(TaskStarted("four"));
+        state.ObserveLine(ItemCompleted("four", "AgentMessage", 70000, 71000));
+        state.ObserveLine(UsageRecordWithKey(400, 0, 75, "four", "f"));
+        Check("a text-only turn clears the estimate flag", state.Tps.HasEstimatedTiming, false);
+        Check("timing is restored after an unmeasurable turn", state.Tps.DisplayTps, 75, 1e-9);
+        state.ObserveLine(Response("function_call", 72000, 71.0, "four"));
+        state.ObserveLine(UsageRecordWithKey(500, 0, 65, "four", "g"));
+        state.ObserveLine(Response("function_call", 99000, null, "four"));
+        state.ObserveLine(UsageRecordWithKey(600, 0, 70, "four", "h"));
+        Check("no result edge: do not count 27s of unknown wait", state.Tps.DisplayTps is null, true);
+        state.ObserveLine(Response("function_call_output", 105000, null, "four"));
+        state.ObserveLine(Response("function_call", 107000, null, "four"));
+        state.ObserveLine(UsageRecordWithKey(800, 0, 90, "four", "i"));
+        Check("later complete responses recover after a missing timing edge", state.Tps.DisplayTps, 45, 1e-9);
+    }
+
     // ------------------------------------------------------------ metric rules
 
     private static void RunMetricRules(TextWriter stdout)
     {
+        var baseline = new TokenSnapshot("root", "", 12345, 0, 0, 0, 0, 0, 0, DateTime.UnixEpoch,
+            BaselineSource: "state-db");
+        Check("a DB-only root has a total, not a cache sample",
+            OverlayPresentationBuilder.BuildCapsuleText(baseline), "⚡ -- tok/s · 12.3K tok · Cache --");
+        Check("DB-only total is not a zero percent cache hit",
+            OverlayPresentationBuilder.BuildCapsuleText(baseline with { InputTokens = 12345 }),
+            "⚡ -- tok/s · 12.3K tok · Cache --");
         Check("cache hit is undefined with no input", MetricFormat.CacheHitPercent(0, 0) is null, true);
         Check("undefined cache renders as --", MetricFormat.FormatCachePercentCompact(0, 0), "--");
         Check("cache hit never exceeds the input basis",
@@ -683,7 +790,7 @@ internal static class SelfTest
         Check("A/new turn: idle before anything happens", state.Tps.DisplayTps is null, true);
         Check("A/new turn: state is idle", state.Tps.StateDescription, "idle");
 
-        // New turn, no model output yet -> "--" even though a previous turn had a value.
+        // First turn, no model output yet -> "--".
         state.ObserveLine(TaskStarted("turn-1"));
         Check("D) new turn with no model output shows --", state.Tps.DisplayTps is null, true);
         Check("D) state is waiting", state.Tps.StateDescription, "waiting");
@@ -702,7 +809,73 @@ internal static class SelfTest
         Check("B) state is completed", state.Tps.StateDescription, "completed");
 
         state.ObserveLine(TaskStarted("turn-2"));
-        Check("D) the next turn again shows -- until it produces output", state.Tps.DisplayTps is null, true);
+        Check("D) same-thread previous measurement stays visible while waiting",
+            MetricFormat.FormatTps(state.Tps.DisplayTps, state.Tps.IsHeld), "~300");
+        Check("D) held previous-turn sample does not change waiting state", state.Tps.StateDescription, "waiting");
+    }
+
+    private static void RunSwitchRecovery()
+    {
+        const string longThread = "long-thread-123";
+        const string otherThread = "other-thread-456";
+        const string turn = "long-turn";
+        var directory = Path.Combine(Path.GetTempPath(), "codex-statusbar-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string Header(string thread) =>
+                $"{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{thread}\",\"originator\":\"Codex Desktop\"}}}}";
+            var longPath = Path.Combine(directory, longThread + ".jsonl");
+            File.WriteAllLines(longPath, [
+                Header(longThread), TaskStarted(turn),
+                ItemCompleted(turn, "AgentMessage", 1000, 5000), ResponseUsage(turn, "early", 200, 200)
+            ]);
+            File.WriteAllLines(Path.Combine(directory, otherThread + ".jsonl"), [Header(otherThread), TaskStarted("other")]);
+            using var monitor = new TokenLogMonitor(directory);
+            monitor.PreferredThreadId = longThread;
+            Check("before switching, the observed turn has a sample", monitor.Poll()?.Tps, 50, 1e-9);
+            monitor.PreferredThreadId = otherThread;
+            Check("switching to another thread never borrows its predecessor's TPS", monitor.Poll()?.Tps is null, true);
+
+            // A large tool result pushes the turn start outside the normal tail read. The first
+            // post-cut usage closes an unobserved response; only the following response can be timed.
+            var padding = "{\"type\":\"world_state\",\"payload\":\"" + new string('x', TpsRules.TailReadBytes) + "\"}";
+            File.AppendAllLines(longPath, [
+                padding, ResponseUsage(turn, "cut", 15_420, 500),
+                ItemCompleted(turn, "CommandExecution", 6000, 60_000), CountUsage(700, 500),
+                ItemCompleted(turn, "AgentMessage", 60_000, 64_000),
+                ResponseUsage(turn, "visible", 15_620, 200), CountUsage(900, 200)
+            ]);
+            monitor.PreferredThreadId = longThread;
+            var resumed = monitor.Poll();
+            Check("switching back recovers a sample after the first complete boundary", resumed?.Tps, 50, 1e-9);
+            Check("a recovered suffix is an estimate using the existing marker", resumed?.TpsEstimated == true, true);
+
+            File.AppendAllLines(longPath, [
+                ItemCompleted(turn, "CommandExecution", 64_000, 90_000),
+                ItemCompleted(turn, "Reasoning", 90_000, 92_000),
+                ResponseUsage(turn, "next", 15_840, 220), CountUsage(1120, 220), TaskComplete(turn)
+            ]);
+            var completed = monitor.Poll();
+            Check("appends extend the recovered window, without the tool wait", completed?.Tps, 70, 1e-9);
+
+            // A single large record can leave only a duplicate usage carrier in the last 4 MB.
+            // Recover the preceding measured response while the task is still waiting on a tool.
+            const string waiting = "waiting";
+            File.AppendAllLines(longPath, [
+                TaskStarted(waiting), ItemCompleted(waiting, "AgentMessage", 100_000, 104_000),
+                ResponseUsage(waiting, "waiting-response", 16_040, 200),
+                padding, ItemCompleted(waiting, "CommandExecution", 104_000, 130_000), CountUsage(1320, 200)
+            ]);
+            var waitingReader = new RolloutReader(longPath);
+            waitingReader.Initialize();
+            Check("a wider tail recovers a sample before a long tool wait", waitingReader.State.Tps.DisplayTps, 50, 1e-9);
+            Check("the recovery stays bounded", waitingReader.TailWindowBytes <= 16 * 1024 * 1024, true);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     // ------------------------------------------------------------------ helpers
@@ -755,6 +928,15 @@ internal static class SelfTest
 
     private static string TokenCount(long input, long cached, long output) =>
         $"{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{UsageBody(input, cached, output)},\"last_token_usage\":{UsageBody(input, cached, output)},\"model_context_window\":950000}}}}}}";
+
+    private static string ResponseUsage(string turn, string response, long cumulative, long output)
+    {
+        var thread = UsageBody(50_000 + cumulative, 45_000, cumulative);
+        return $"{{\"type\":\"token_usage_record\",\"payload\":{{\"turn_id\":\"{turn}\",\"response_id\":\"{response}\",\"usage\":{UsageBody(1500, 1000, output)},\"turn_token_usage\":{thread},\"thread_token_usage\":{thread}}}}}";
+    }
+
+    private static string CountUsage(long cumulative, long output) =>
+        $"{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{UsageBody(20_000 + cumulative, 18_000, cumulative)},\"last_token_usage\":{UsageBody(1500, 1000, output)}}}}}}}";
 
     private static string UsageBody(long input, long cached, long output) =>
         $"{{\"input_tokens\":{input},\"cached_input_tokens\":{cached},\"cache_write_input_tokens\":0,\"output_tokens\":{output},\"reasoning_output_tokens\":0,\"total_tokens\":{input + output}}}";

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-Validate the TPS formula against official rollout data.
+Historical experiment: text/reasoning-only TPS against official rollout data.
+
+This intentionally tests the earlier hypothesis and omits tool argument generation.
+Use verify_metrics.py or compare_debug_vs_raw.py for the current monitor.
 
 Hypothesis under test
 ---------------------

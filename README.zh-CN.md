@@ -37,22 +37,21 @@ Codex 窗口旁。
 
 ```
 turn_tps = 1000 × Σ(official output_tokens of the turn's model responses)
-                ÷ |union of the turn's Reasoning and AgentMessage item windows|
+                ÷ |union of reasoning, reply and tool-argument windows in ms|
 ```
 
-用文字表述：**官方 output token 数 ÷ 模型真正用于产出输出的时间。** 只有 `Reasoning` 与
-`AgentMessage` 两种条目的时间窗参与计算。`CommandExecution`、`FileChange`、`McpToolCall`、
-`WebSearch`、`UserMessage`、`ImageView` 的时长**在构造上就被排除** —— 任何工具执行、用户思考
-时间、排队时间、整轮墙钟时间都永远不会进入分母。
+**生成工具参数算模型输出，等待工具运行不算**。例如，写回复用 1 秒、生成命令用 3 秒、执行命令
+用 30 秒，累计输出 400 个 Token，速率就是 400 ÷ 4 = 100 tok/s。重叠时间只算一次。
 
-**分母是区间并集（interval union），不是求和。** `Reasoning` 与 `AgentMessage` 的时间窗可能
-重叠或相接，参与计算的是合并后的长度：覆盖 `[0 s,5 s]` 与 `[4 s,10 s]` 的两个时间窗是 **10 s**
-的模型活动，而不是 `5 + 6 = 11 s`。工具时间窗永不参与合并，因此夹在两个模型时间窗*之间*的工具
-调用不会把两者桥接起来。
+* 正文和推理使用 `AgentMessage` 和 `Reasoning` 的起止时间。
+* `function_call` 和 `custom_tool_call` 使用请求记录里的
+  `internal_chat_message_metadata_passthrough.create_time`（秒级时间戳）到该记录的
+  `timestamp` 估算生成时间，可能含传输和落盘延迟。不把命令执行或工具返回的内容当作模型输出。
+* 创建时间不可用时，取本轮内最近的可用起点，如轮次开始、上一条目完成、工具结果返回或同批上一次
+  调用的生成结束时间。这种估算可能包含请求延迟。不会从上一次响应跨过未知的工具等待时间。
+  如果缺少可用的起止时间，本轮显示 `--`，不再用纯文本耗时去除全部输出。
 
-这**不是**估算，也**不是**按字符数换算的替代品 —— 分子永远是官方 token 计数，分母永远是实测的
-模型活动时间。它也不等同于你从原始 SSE 流上量到的速度，因此这里把它描述为*由官方 token 用量
-推导出的模型吞吐*，而不是声称它在数学上精确。
+下面的原始流对比数据早于工具参数计时，不能用于判断工具参数耗时的估算精度。
 
 **实测精度。** `tools/groundtruth_tps.mjs` 会以 `experimentalRawEvents` 启动它自己的
 app-server，运行各种形态的轮次，并为每一轮同时记录两个速度：直接从流式增量测得的，以及由上面
@@ -71,10 +70,7 @@ app-server，运行各种形态的轮次，并为每一轮同时记录两个速�
 时间窗只有 **18 ms** —— 在那里成为瓶颈的是计时信号的分辨率，而不是公式。实际结论：任何模型
 时间窗短于约 0.5 s 的读数都应视为噪声；展开面板与调试日志都会打印时间窗长度，便于你自己判断。
 
-**token 语义，已验证。** `output_tokens` 是模型产出的全部内容，而 `reasoning_output_tokens` 是
-它**子集**，因此 `visible = output − reasoning`。所以分子包含隐藏的推理 token，分母包含
-`Reasoning` 时间窗，两边覆盖的是同一段区间。在每一个实测轮次上都检查过
-（14 轮中 `reasoning_output_tokens <= output_tokens` 全部成立）。
+**输出量**：`output_tokens` 已包含推理和工具参数，因此只减去推理 Token 也不能得到可见回复的长度。
 
 * 分子**永远是官方 token 计数**。token 从不按字符数估算，本项目任何地方都没有使用分词器
   （tokenizer）。
@@ -82,25 +78,21 @@ app-server，运行各种形态的轮次，并为每一轮同时记录两个速�
   每当一个模型响应完成它就推进一次。
 * `last_turn_tps`（`Last completed TPS`）是刚刚结束那一轮的最终值。它在**生成停止后仍然保留** ——
   状态条不会重置回 `--`。
-* 相邻采样点用 EMA（指数移动平均）平滑（`alpha = 0.35`，滞后不到约 3 个采样点），这样数字不会
-  在响应边界上抖动。
-* 前置的 `~`（`⚡ ~192 tok/s`）标记一个被*保持*的值：自该值被测得以来，生成已经向前推进了
-  （有工具调用完成，或累积了更多模型时间）。
+* 收到新的用量记录时，直接显示本轮累计比值，不再对多次累计比值进行二次平滑。
+* `≈68 tok/s` 表示耗时包含估算。保持上次读数时优先显示 `~`，详情和 `TPS estimated` 日志仍会标明估算。
+* 前置的 `~`（`⚡ ~192 tok/s`）表示保留了上一次读数。新一轮还没有样本时，会保留同一会话的
+  上轮速度；等待新响应或工具执行时也可能保留读数。
 * 如果算不出来就显示 `--`。非有限、零或负的值都显示 `--`，而高于 100 000 tok/s 的比值会直接
   拒绝显示，而不是画出来。**任何东西都不会被编造出来。**
 
-**为什么没有原始流式增量。** Codex Desktop 不持久化任何流式增量：rollout（Codex 的会话记录
-文件）的 JSONL 里只有 `item_completed` 记录（`item_updated` / `agent_message_delta` 并不作为
-持久化记录存在），而桌面端自己的 `codex app-server` 通过 stdio 绑定在 Electron 主进程上，外部
-进程无法接入它的事件流。`item_completed` 确实带有 `started_at_ms` / `completed_at_ms`，上面用的
-就是这个官方的逐条目模型输出时间窗。
+会话日志记录已完成的条目，没有逐 Token 的流式增量，因此不能测量逐 Token 的瞬时速度。
 
 **TPS 状态机。** `idle` → `waiting` → `generating` → `completed`，在调试日志中原样报告：
 
 | 状态 | 状态条显示什么 |
 |---|---|
 | `idle` —— 还没看到任何轮次 | `-- tok/s` |
-| `waiting` —— 新一轮开始，尚无模型输出 | `-- tok/s`（绝不显示上一轮的值） |
+| `waiting` —— 本轮还没有测得速度 | 同一会话的上一轮读数（带 `~`）；没有则显示 `-- tok/s` |
 | `generating` —— 已测到模型输出，轮次进行中 | 实时值，每个响应更新一次 |
 | `generating`，工具正在运行 | **保留**上一次的模型值，绝不显示 `0 tok/s` |
 | `completed` —— 轮次结束 | 该轮的最终值，予以保留 |
@@ -160,10 +152,10 @@ cache_hit_rate = Σ cached_input_tokens / Σ input_tokens × 100%
 
 | 指标 | 主要来源 | 恢复 / 回退来源 |
 |---|---|---|
-| TPS | rollout 的 `event_msg/item_completed`（`started_at_ms`、`completed_at_ms`）+ 每个响应的官方 `output_tokens` | 无 —— 取不到就显示 `--` |
+| TPS | 条目时间窗、工具请求的时间戳和官方 `output_tokens` | 同一轮的时间边界；不可用时显示 `--` |
 | Total | rollout 中的累计用量（`input + output`） | `state_5.sqlite` → `threads.tokens_used` |
 | Cache | rollout 中的累计用量（`cached_input_tokens`、`input_tokens`） | 无 |
-| **当前活跃的是哪个对话** | **`\\.\pipe\codex-ipc` 广播 `thread-stream-following-changed` → `conversationId`** | `state_5.sqlite` → 按 `recency_at_ms` 排序的 `threads` |
+| **活跃会话** | `codex-ipc` 广播 `thread-stream-following-changed` → `conversationId` | 桌面端记录的本地会话路径，其次是按最近活跃排序的主会话 |
 | TTFT / 轮次时长 | rollout 的 `event_msg/task_complete`（`time_to_first_token_ms`、`duration_ms`） | 无 |
 
 所有来源都以**只读**方式打开。会话文件永不被修改。没有网络访问、没有遥测、没有代理转发、没有
@@ -205,7 +197,12 @@ cache_hit_rate = Σ cached_input_tokens / Σ input_tokens × 100%
   网，调试日志会给它打标记（`tail-window-extended:<n>MB`）。在一个 501 个文件、1 GB 的语料库上
   它一次都没有发生过。
 * 面对新对话，尾部读取会立即恢复合计，因此重启恢复是瞬时的，且与历史长度无关。
-* 启动时的基线来自 IPC 广播（Codex 在连接后立即发送它），因此监控器重启后会落在正确的对话上。
+* 切回长任务时，只用第一笔可见用量之后的完整响应估算速度。如果尾部还没有可用样本，测速搜索窗口
+  最多扩到 16 MB。计算累计输出差值时，只比较来自同一种日志的读数。
+* 优先使用锁定会话或 IPC 通知。没有实时通知时，从同一配置目录的 `.codex-global-state.sqlite`
+  读取 `desktop-last-route-v1`。唯一明确的 `/local/<id>` 可以指向当前打开但空闲的对话。
+  没有可用路径时，在 `state_5.sqlite` 中按最近活跃顺序检查未归档会话。子代理可能与主会话有相同的
+  `originator`，所以还会检查日志首行的会话来源和代理字段。
 * 不热循环扫描 `~/.codex`。变更通知是事件驱动的（`FileSystemWatcher`），配合基于偏移的增量
   解析，所以每次更新的代价是 O(新增字节)。
 * 每个对话的状态以
@@ -215,7 +212,7 @@ cache_hit_rate = Σ cached_input_tokens / Σ input_tokens × 100%
 
 | 情况 | 行为 |
 |---|---|
-| Codex 未启动 / `codex-ipc` 不存在 | 以指数退避（350 ms → 5 s）重连，不做忙等轮询；回退到 `state_5.sqlite` 并报告 `active-thread-source = sqlite-fallback` |
+| `codex-ipc` 不存在 | 以指数退避（350 ms → 5 s）重连；依次尝试 `desktop-route`、`sqlite-fallback` |
 | Codex 重启 / Electron 重新加载 | 管道消失后又被重新创建；监控器自行重连并切回 `active-thread-source = ipc` |
 | `initialize` 失败或某个帧畸形 | 跳过该帧，监听器重连；一条坏消息永远不会干掉监听器 |
 | app-server / 文件不可用 | Total 与 Cache 仍能从会话文件工作；TPS 显示 `--` |
@@ -528,9 +525,8 @@ Warnings:            none
 
 字段说明：
 
-* **`Active thread source`** 是 `ipc`（由 Codex 自己的广播选定对话）、`sqlite-fallback`（由按最近
-  活跃排序的数据库选定）、`rollout`（由新建的 rollout 文件选定）或 `none`。管道重新可用后它会
-  自动切回 `ipc`。
+* **`Active thread source`**：`forced`（指定会话）、`ipc`、`desktop-route`（桌面端记录的路径）、
+  `sqlite-fallback`（最近活跃的主会话）、`rollout`（新建的日志文件）或 `none`。
 * **`Total`** 打印为 `Input + Output`，也就是字面上文档所写的那个公式，而不是载体自带的
   `total_tokens` 字段。
 * **`Merged model elapsed ms`** 是区间的*并集*，而 **`Model intervals`** 列出参与合并的时间窗 ——
@@ -645,6 +641,7 @@ python tools\verify_metrics.py          # real conversations, raw vs derived
 python tools\make_fixtures.py           # deterministic fixtures + assertions
 python tools\verify_tail_recovery.py    # bounded-tail recovery == full parse
 python tools\compare_debug_vs_raw.py    # what the monitor PRINTED vs the raw rollout
+python tools\verify_thread_routing.py dist\CodexStatusbar.exe  # 模拟会话，不读取真实聊天
 node tools\groundtruth_tps.mjs          # derived TPS vs streaming-delta ground truth
 node tools\probe_codex_ipc.mjs          # dump the Codex IPC broadcast vocabulary
 ```
@@ -704,9 +701,8 @@ schema，这样事件词汇表可以对着任何未来版本重新核对而不�
    一次。在*没有工具调用的单次长回答*期间，它保持在上一次测得的值（显示为 `~243 tok/s`），只有
    当该响应结束时才更新。这是 Codex 暴露能力的限制，不是"抹平了的猜测" —— 另一种做法是编一个
    数字出来，而这个项目拒绝那样做。
-2. **`codex-ipc` 管道是 Codex 的内部、未公开接口。** 它是唯一能得知当前显示的是哪个对话的途径，
-   而 OpenAI 可能改动它。如果它失效，状态条会回退到按 `recency_at_ms` 排序，并停止跟随切换到
-   *空闲*对话；总量与缓存仍然正确。
+2. **IPC 和桌面路径都是内部接口**。持久化的路径可能略有滞后。如果两者都不可用，按最近活跃顺序
+   选择主会话仍可能错过当前打开的空闲对话。
 3. **多窗口没有被可靠支持，也没有为了绕过它去做 hack。** 单窗口行为是正确的；打开两个 Codex 窗口
    时，以下结论直接来自协议本身：
    * IPC 广播*确实*能标识窗口 —— 它携带 `sourceClientId`（每个窗口一个）与 `targetClientIds` ——

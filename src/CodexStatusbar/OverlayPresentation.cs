@@ -167,8 +167,7 @@ internal static class OverlayPresentationBuilder
     /// The collapsed strip at every verbosity, widest first, as one line each:
     /// <c>⚡ 243 tok/s · 5.7M tok · Cache 98%</c>.
     ///
-    /// Total is rendered as <c>input + output</c> — the strict definition — not as the carrier's
-    /// own <c>total_tokens</c> field, so what is displayed is literally the documented formula.
+    /// Use input + output when available, or the DB total before the first usage record.
     /// Cache renders as <c>--</c> when input is 0, never as 0% or NaN. TPS renders as <c>--</c>
     /// whenever it is unknown, and gains a leading <c>~</c> while it is a held value.
     /// </summary>
@@ -176,9 +175,10 @@ internal static class OverlayPresentationBuilder
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         return BuildCapsuleVariants(
-            MetricFormat.FormatTps(snapshot.Tps, snapshot.TpsHeld),
-            MetricFormat.CompactTokens(snapshot.InputTokens + snapshot.OutputTokens),
-            MetricFormat.FormatCachePercentCompact(snapshot.InputTokens, snapshot.CachedInputTokens),
+            MetricFormat.FormatTps(snapshot.Tps, snapshot.TpsHeld, snapshot.TpsEstimated),
+            MetricFormat.CompactTokens(snapshot.DisplayTotal),
+            snapshot.OnlyDatabaseTotal ? "--" :
+                MetricFormat.FormatCachePercentCompact(snapshot.InputTokens, snapshot.CachedInputTokens),
             snapshot.HasUsage);
     }
 
@@ -225,7 +225,7 @@ internal static class OverlayPresentationBuilder
             DisplayField.Input => FormatTokenCount(snapshot.InputTokens),
             DisplayField.Output => FormatTokenCount(snapshot.OutputTokens),
             DisplayField.CacheHit => FormatTokenCount(snapshot.CachedInputTokens),
-            DisplayField.CacheHitRate => $"{snapshot.CacheHitPercent:0}%",
+            DisplayField.CacheHitRate => snapshot.CacheHitPercent is double percent ? $"{percent:0}%" : NoValue,
             DisplayField.CacheMiss => FormatTokenCount(snapshot.UncachedInputTokens),
             DisplayField.Context => $"{FormatTokenCount(snapshot.ContextUsedTokens)} / {FormatTokenCount(snapshot.ContextWindowTokens)}",
             DisplayField.ContextPercent => $"{contextPercent:0}%",
@@ -235,7 +235,8 @@ internal static class OverlayPresentationBuilder
             _ => throw new ArgumentOutOfRangeException(nameof(field), field, "不支持的展示字段。")
         };
         var hasValue = field != DisplayField.Thread || !string.IsNullOrWhiteSpace(snapshot.ThreadId);
-        return new OverlayMetric(field, labels.Compact, labels.Expanded, value, hasValue);
+        var expanded = field == DisplayField.Tps && snapshot.TpsEstimated ? "输出速度（估算）" : labels.Expanded;
+        return new OverlayMetric(field, labels.Compact, expanded, value, hasValue);
     }
 
     private static (string Compact, string Expanded) GetLabels(DisplayField field)
@@ -259,7 +260,7 @@ internal static class OverlayPresentationBuilder
 
     /// <summary>TPS cell used by the expanded panel and the tray menu: e.g. "243 tok/s", "-- tok/s".</summary>
     private static string FormatTpsValue(TokenSnapshot snapshot) =>
-        MetricFormat.FormatTps(snapshot.Tps, snapshot.TpsHeld) + " tok/s";
+        MetricFormat.FormatTps(snapshot.Tps, snapshot.TpsHeld, snapshot.TpsEstimated) + " tok/s";
 
     private static string SanitizeSingleLine(string value)
     {
