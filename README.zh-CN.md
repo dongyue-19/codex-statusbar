@@ -363,14 +363,9 @@ strip.centreY = toolbar row centre                          (the model selector'
 移动 Codex、最大化它、移到另一台显示器或改变 DPI，都会让状态条与 Context 控件保持 10 DIP 的距离，
 而不需要从任何一次观测里重新推算。
 
-参照物是按一条梯子（ladder）寻找的，调试日志总会说明用了哪一级：
+自动和手动模式都要求当前窗口有聊天输入框和上下文用量圆环。插件详情、设置等页面没有该控件，或无障碍接口报告它已移出屏幕时，状态条隐藏，回到聊天页后自动恢复。仅盖住圆环、但仍向无障碍接口暴露底层控件的浮层可能不会触发隐藏。
 
-| 级别 | 来源 | 如何找到 |
-|---|---|---|
-| 1 | `uia-context` | 输入框卡片（composer card）的 `Image` 子节点，其名称以 `上下文用量` / `Context usage` 开头，或其 class 含 `codex-description`，或它就是输入框唯一的 `Image` 子节点。**实际运行中用的就是这一级。** |
-| 2 | `uia-model` | 一个暴露 **ExpandCollapse** 模式的 `Button`，位于 Context 指示器右侧；用它的左边缘代表 Context 控件的左边缘，再减去实测的、Context 指示器所占的 20 DIP |
-| 3 | `uia-composer` | 输入框卡片本身，工具行由它的右下角推导 |
-| 4 | `window-fallback` | 只有 Codex 窗口矩形，加上同一套实测的右下角 DIP 偏移 |
+识别到会话切换时，立即丢弃旧坐标，连续三次从窗口根节点重新查找控件，首次结果不用于绘制。找不到圆环时约每秒重试一次；定位稳定后恢复常规轮询。
 
 输入框卡片是按结构识别的 —— 它是 `ProseMirror` contenteditable 的 ControlView 父节点 —— 而模型
 选择器是按模式（pattern）而不是按名称识别的，因为它的 `AutomationId` 是 Radix 生成的
@@ -580,8 +575,7 @@ Actual strip rect:   (1381, 1390) 312x33
 Clamped:             no
 ```
 
-`Reference source` 是 `uia-context`（正常）、`uia-model`、`uia-composer` 或 `window-fallback` 之一
-—— 因此一次改变了无障碍树（accessibility tree）的 Codex 更新会在这里暴露，而不是表现为状态条神秘地移动了。在手动模式
+停靠成功时，调试日志会显示 `Reference source: uia-context`。在手动模式
 下，同一段会改为报告锚点与偏移，其中 `Requested` 是 `anchor + offset`，`Actual` 是窗口真实所在的
 位置；只有当 `Clamped: yes` 时两者才会不同，而即便如此保存的偏移也未被改动。该段的标题刻意不含
 冒号，以免解析指标块的工具受到影响，并且以空行结束。
@@ -640,7 +634,7 @@ CodexStatusbar.exe --hotkey-probe out.json      # Ctrl+Alt+Shift+P (fails by des
 ## 6. 自己验证这些数字
 
 ```
-CodexStatusbar.exe --self-test fixtures            # 296 checks over the production code (268 without fixtures)
+CodexStatusbar.exe --self-test fixtures            # 包含新版和旧版会话日志样例
 python tools\verify_metrics.py          # real conversations, raw vs derived
 python tools\make_fixtures.py           # deterministic fixtures + assertions
 python tools\verify_tail_recovery.py    # bounded-tail recovery == full parse
@@ -670,7 +664,7 @@ Codex 窗口，每次都把状态条的*真实*矩形与 `anchor + offset` 对�
   合并为 `10000` ms 而不是 `11000`；一个 5000 ms 的 `CommandExecution` 不改变结果；两种载体；
   五个重复计数场景；九个锚点与 3×3 区域规则；25 次缩放循环后保存的偏移不被改动；显示钳制永不
   写回；以及 `CodexThemeSource` 的 TOML 规则，包括针对本机真实 `config.toml` 的检查。
-  **带 fixtures 为 246 checks、不带为 218 checks，目前全部通过。**
+  停靠测试覆盖输入框焦点变化、圆环缺失和旧会话的定位结果延迟返回。
 * **`make_fixtures.py`** 写出 `fixtures\fixture-modern.jsonl` 与 `fixtures\fixture-legacy.jsonl`，
   并断言精确的期望值。TPS 固定装置（fixture）构造得让答案是精确的：Reasoning 4000 ms + AgentMessage
   3000 ms = 7000 ms 的模型输出，其间夹着一个**必须被排除的 5000 ms `CommandExecution`**；
@@ -743,14 +737,9 @@ schema，这样事件词汇表可以对着任何未来版本重新核对而不�
 12. **这些"外观向"的测量来自一台机器。** 光晕对比、DPI 表格、字体对比与缩放数字都是在本机产出的
     （Windows 11、150 % 缩放、Codex 26.928.3736.0、`--text-sm: 13px`）。要在另一套环境复现，请
     重新运行相应探针。
-13. **停靠依赖 Codex 的无障碍树，而 Windows/Chromium 只在被要求时才构建
-    它。** 查询 UI Automation 才让这棵树存在；因此状态条只在停靠时去查询，切到手动模式后完全停止
-    查询。开启跟踪器时实测开销：45 秒内 31 ms CPU，即单核的 0.069 % —— 与上一轮无法区分。如果
-    Codex 将来在关闭无障碍的情况下发布、或重命名输入框的 DOM，定位梯子会退化到 `uia-composer`，
-    再退化到 `window-fallback`；调试日志里的 `Reference source` 会说明用的是哪一级。
-14. **回退级别 3 和 4 使用的是实测 DIP 偏移，而不是实时几何。** 它们取自一个真实输入框（150 %、
-    浅色主题、侧栏展开），并锚定在右下角，因此是优雅降级（graceful degradation）而非等价实现。
-    级别 1 和 2 不需要这类常量。
+13. **显示依赖无障碍树**。通过中英文标签识别圆环；其他语言下，图标需带百分比，并同时具有
+    `icon-xs` 和 `text-codex-description` 两个类名。
+14. **不再按窗口位置猜测**。仅找到模型选择器、输入框或窗口时不会显示状态条。
 15. **引用 UI Automation API 让 exe 多了约 9 MB。** 托管 UIA 程序集位于 Windows Desktop 的 "WPF"
     profile 中，所以构建会引用该 profile，然后从发布产物中剪掉 WPF 应用层（PresentationFramework
     以及 themes/printing/ribbon 相关程序集，未压缩约 40 MB）。剩下的 —— PresentationCore、
@@ -837,7 +826,7 @@ WAITING_FOR_CODEX ── Codex detected ──▶ ATTACHING ── IPC/session o
 |---|---|---|
 | `WAITING_FOR_CODEX` | 进程监视器与托盘图标。没有 IPC 重连循环、没有 rollout 扫描、没有 `state_5.sqlite` 查询、没有 UI Automation、没有 Codex 主题轮询 | `状态条：Waiting` |
 | `ATTACHING` | 各子系统已启动并探测其就绪状态：在 0 / 250 / 500 ms / 1 s / 2 s 重试，之后每 2 s 一次 | `状态条：Connecting` |
-| `ACTIVE` | 全部功能 —— IPC 对话路由、rollout 读取器，以及（在停靠模式下）输入框底栏跟踪器 | `状态条：Active` |
+| `ACTIVE` | 全部功能 —— IPC 对话路由、rollout 读取器，以及输入框底栏跟踪器 | `状态条：Active` |
 | `DETACHING` | 拆解 —— 隐藏覆盖窗口、停止 IPC 读取器并忘掉它的对话、释放 rollout 读取器、关闭 UIA 跟踪器 | `状态条：Detaching` |
 
 **Codex 退出永远不会结束这个进程。** 监视器回到 `WAITING_FOR_CODEX`，等待下一次启动，所以第二次
