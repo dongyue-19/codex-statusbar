@@ -74,6 +74,9 @@ internal static class SelfTest
         Section("TPS state machine");
         RunStateMachine(stdout);
 
+        Section("TPS recovery after switching back to a long turn");
+        RunSwitchRecovery();
+
         Section("overlay presentation: transparency, shadow, position model");
         RunOverlayPresentation(stdout);
 
@@ -572,6 +575,33 @@ internal static class SelfTest
         Check("8) thread-sized turn_token_usage is not used as the turn numerator",
             turnEqualsThread.Tps.TurnOutputTokens, 900L);
         Check("8) TPS stays 900 tokens / 2000 ms", turnEqualsThread.Tps.DisplayTps, 450.0, 1e-9);
+
+        // The two counters can have different offsets, even though their per-response usage agrees.
+        var diverging = new RolloutStreamState();
+        diverging.ObserveLine(UsageRecordWithKey(30_000, 20_000, 14_920, "previous", "previous"));
+        diverging.ObserveLine(TokenCount(10_000, 8_000, 200));
+        diverging.ObserveLine(TaskStarted("diverging"));
+        diverging.ObserveLine(ItemCompleted("diverging", "Reasoning", 1000, 5000));
+        diverging.ObserveLine(ResponseUsage("diverging", "one", 15_130, 210));
+        Check("9) first carrier does not add the 14720-token offset", diverging.Tps.DisplayTps, 52.5, 1e-9);
+        diverging.ObserveLine(CountUsage(410, 210));
+        Check("9) the duplicate response does not change TPS", diverging.Tps.DisplayTps, 52.5, 1e-9);
+        Check("9) the duplicate does not create another sample", diverging.Tps.SampleCount, 1);
+        diverging.ObserveLine(ItemCompleted("diverging", "AgentMessage", 9000, 13000));
+        diverging.ObserveLine(CountUsage(620, 210));
+        diverging.ObserveLine(ResponseUsage("diverging", "two", 15_340, 210));
+        Check("9) two responses with identical usage values still advance the counter",
+            diverging.Tps.TurnOutputTokens, 420L);
+        Check("9) carrier arrival order does not matter", diverging.Tps.DisplayTps, 52.5, 1e-9);
+
+        var cumulativeOnly = new RolloutStreamState();
+        cumulativeOnly.ObserveLine(ResponseUsage("old", "old", 15_000, 0));
+        cumulativeOnly.ObserveLine(CountUsage(200, 0));
+        cumulativeOnly.ObserveLine(TaskStarted("cumulative-only"));
+        cumulativeOnly.ObserveLine(ItemCompleted("cumulative-only", "Reasoning", 1000, 5000));
+        cumulativeOnly.ObserveLine(ResponseUsage("cumulative-only", "new", 15_200, 0));
+        cumulativeOnly.ObserveLine(CountUsage(400, 0));
+        Check("10) fallback cumulative deltas also stay in their own carrier", cumulativeOnly.Tps.DisplayTps, 50, 1e-9);
     }
 
     // ---------------------------------------------------------- interval union
@@ -700,6 +730,10 @@ internal static class SelfTest
         state.ObserveLine(Response("function_call", 99000, null, "four"));
         state.ObserveLine(UsageRecordWithKey(600, 0, 70, "four", "h"));
         Check("no result edge: do not count 27s of unknown wait", state.Tps.DisplayTps is null, true);
+        state.ObserveLine(Response("function_call_output", 105000, null, "four"));
+        state.ObserveLine(Response("function_call", 107000, null, "four"));
+        state.ObserveLine(UsageRecordWithKey(800, 0, 90, "four", "i"));
+        Check("later complete responses recover after a missing timing edge", state.Tps.DisplayTps, 45, 1e-9);
     }
 
     // ------------------------------------------------------------ metric rules
@@ -756,7 +790,7 @@ internal static class SelfTest
         Check("A/new turn: idle before anything happens", state.Tps.DisplayTps is null, true);
         Check("A/new turn: state is idle", state.Tps.StateDescription, "idle");
 
-        // New turn, no model output yet -> "--" even though a previous turn had a value.
+        // First turn, no model output yet -> "--".
         state.ObserveLine(TaskStarted("turn-1"));
         Check("D) new turn with no model output shows --", state.Tps.DisplayTps is null, true);
         Check("D) state is waiting", state.Tps.StateDescription, "waiting");
@@ -775,7 +809,73 @@ internal static class SelfTest
         Check("B) state is completed", state.Tps.StateDescription, "completed");
 
         state.ObserveLine(TaskStarted("turn-2"));
-        Check("D) the next turn again shows -- until it produces output", state.Tps.DisplayTps is null, true);
+        Check("D) same-thread previous measurement stays visible while waiting",
+            MetricFormat.FormatTps(state.Tps.DisplayTps, state.Tps.IsHeld), "~300");
+        Check("D) held previous-turn sample does not change waiting state", state.Tps.StateDescription, "waiting");
+    }
+
+    private static void RunSwitchRecovery()
+    {
+        const string longThread = "long-thread-123";
+        const string otherThread = "other-thread-456";
+        const string turn = "long-turn";
+        var directory = Path.Combine(Path.GetTempPath(), "codex-statusbar-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string Header(string thread) =>
+                $"{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{thread}\",\"originator\":\"Codex Desktop\"}}}}";
+            var longPath = Path.Combine(directory, longThread + ".jsonl");
+            File.WriteAllLines(longPath, [
+                Header(longThread), TaskStarted(turn),
+                ItemCompleted(turn, "AgentMessage", 1000, 5000), ResponseUsage(turn, "early", 200, 200)
+            ]);
+            File.WriteAllLines(Path.Combine(directory, otherThread + ".jsonl"), [Header(otherThread), TaskStarted("other")]);
+            using var monitor = new TokenLogMonitor(directory);
+            monitor.PreferredThreadId = longThread;
+            Check("before switching, the observed turn has a sample", monitor.Poll()?.Tps, 50, 1e-9);
+            monitor.PreferredThreadId = otherThread;
+            Check("switching to another thread never borrows its predecessor's TPS", monitor.Poll()?.Tps is null, true);
+
+            // A large tool result pushes the turn start outside the normal tail read. The first
+            // post-cut usage closes an unobserved response; only the following response can be timed.
+            var padding = "{\"type\":\"world_state\",\"payload\":\"" + new string('x', TpsRules.TailReadBytes) + "\"}";
+            File.AppendAllLines(longPath, [
+                padding, ResponseUsage(turn, "cut", 15_420, 500),
+                ItemCompleted(turn, "CommandExecution", 6000, 60_000), CountUsage(700, 500),
+                ItemCompleted(turn, "AgentMessage", 60_000, 64_000),
+                ResponseUsage(turn, "visible", 15_620, 200), CountUsage(900, 200)
+            ]);
+            monitor.PreferredThreadId = longThread;
+            var resumed = monitor.Poll();
+            Check("switching back recovers a sample after the first complete boundary", resumed?.Tps, 50, 1e-9);
+            Check("a recovered suffix is an estimate using the existing marker", resumed?.TpsEstimated == true, true);
+
+            File.AppendAllLines(longPath, [
+                ItemCompleted(turn, "CommandExecution", 64_000, 90_000),
+                ItemCompleted(turn, "Reasoning", 90_000, 92_000),
+                ResponseUsage(turn, "next", 15_840, 220), CountUsage(1120, 220), TaskComplete(turn)
+            ]);
+            var completed = monitor.Poll();
+            Check("appends extend the recovered window, without the tool wait", completed?.Tps, 70, 1e-9);
+
+            // A single large record can leave only a duplicate usage carrier in the last 4 MB.
+            // Recover the preceding measured response while the task is still waiting on a tool.
+            const string waiting = "waiting";
+            File.AppendAllLines(longPath, [
+                TaskStarted(waiting), ItemCompleted(waiting, "AgentMessage", 100_000, 104_000),
+                ResponseUsage(waiting, "waiting-response", 16_040, 200),
+                padding, ItemCompleted(waiting, "CommandExecution", 104_000, 130_000), CountUsage(1320, 200)
+            ]);
+            var waitingReader = new RolloutReader(longPath);
+            waitingReader.Initialize();
+            Check("a wider tail recovers a sample before a long tool wait", waitingReader.State.Tps.DisplayTps, 50, 1e-9);
+            Check("the recovery stays bounded", waitingReader.TailWindowBytes <= 16 * 1024 * 1024, true);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     // ------------------------------------------------------------------ helpers
@@ -828,6 +928,15 @@ internal static class SelfTest
 
     private static string TokenCount(long input, long cached, long output) =>
         $"{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{UsageBody(input, cached, output)},\"last_token_usage\":{UsageBody(input, cached, output)},\"model_context_window\":950000}}}}}}";
+
+    private static string ResponseUsage(string turn, string response, long cumulative, long output)
+    {
+        var thread = UsageBody(50_000 + cumulative, 45_000, cumulative);
+        return $"{{\"type\":\"token_usage_record\",\"payload\":{{\"turn_id\":\"{turn}\",\"response_id\":\"{response}\",\"usage\":{UsageBody(1500, 1000, output)},\"turn_token_usage\":{thread},\"thread_token_usage\":{thread}}}}}";
+    }
+
+    private static string CountUsage(long cumulative, long output) =>
+        $"{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{UsageBody(20_000 + cumulative, 18_000, cumulative)},\"last_token_usage\":{UsageBody(1500, 1000, output)}}}}}}}";
 
     private static string UsageBody(long input, long cached, long output) =>
         $"{{\"input_tokens\":{input},\"cached_input_tokens\":{cached},\"cache_write_input_tokens\":0,\"output_tokens\":{output},\"reasoning_output_tokens\":0,\"total_tokens\":{input + output}}}";

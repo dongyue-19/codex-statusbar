@@ -125,7 +125,7 @@ internal static class TpsRules
     /// <summary>A single model-output item longer than this is suspect and contributes nothing.</summary>
     public const long MaximumItemDurationMs = 600_000;
 
-    /// <summary>Restart recovery only ever reads this many bytes from the end of a rollout file.</summary>
+    /// <summary>Initial tail size for restart recovery, and the incremental read threshold.</summary>
     public const int TailReadBytes = 4 * 1024 * 1024;
 
     /// <summary>Anything above this means the denominator is wrong; refuse rather than display it.</summary>
@@ -180,17 +180,16 @@ internal sealed class TpsTracker
     private long? _lastItemEndMs;
     private bool _turnItemsComplete;
 
-    // Numerator. Three official carriers are tracked independently. The two exact ones
-    // (turn_token_usage and the thread-cumulative delta) are combined with max; the per-response
-    // sum is only used when neither exact carrier is available, so repeat events can never inflate it.
+    // The cumulative carriers can have different origins, so each has its own baseline.
+    private readonly OutputCounter _usageRecordOutput = new();
+    private readonly OutputCounter _tokenCountOutput = new();
     private long _turnOutputFromTurnUsage;
-    private long _turnOutputFromThreadDelta;
     private long _turnOutputFromResponses;
-    private long _threadOutputAtTurnStart;
-    private bool _hasThreadOutputBaseline;
 
     // The cumulative ratio is sampled at usage boundaries, not on each UI event.
+    private bool _hasUsageAnchor;
     private long? _callBoundaryMs;
+    private double? _measuredTps;
     public bool HasEstimatedTiming { get; private set; }
     private long _lastFoldGenerationMs = -1;
     private long _lastFoldOutputTokens = -1;
@@ -251,15 +250,16 @@ internal sealed class TpsTracker
         {
             if (Streaming)
             {
-                return DisplayTps is null ? "waiting" : "generating";
+                return _measuredTps is null ? "waiting" : "generating";
             }
 
             return DisplayTps is null && LastTurnTps is null ? "idle" : "completed";
         }
     }
 
-    /// <summary>The last ratio with matched output and timing. Never mix in a pending response.</summary>
-    public double? DisplayTps { get; private set; }
+    /// <summary>A matched sample, or the same thread's last turn while a fresh turn is waiting.</summary>
+    public double? DisplayTps =>
+        _measuredTps ?? (Streaming && _turnItemsComplete ? LastTurnTps : null);
 
     /// <summary>Average TPS retained after the most recent turn finished.</summary>
     public double? LastTurnTps { get; private set; }
@@ -272,17 +272,15 @@ internal sealed class TpsTracker
     public int SampleCount { get; private set; }
 
     /// <summary>
-    /// True when the whole turn was observed from its <c>task_started</c> record. When false the
-    /// denominator is only a lower bound (the tail window began mid-turn), so TPS stays unknown:
-    /// "--" is correct there, 0 would be a lie.
+    /// True when the entire turn is timed; a partial turn can measure only its observed suffix.
     /// </summary>
     public bool TurnItemsComplete => _turnItemsComplete;
 
     /// <summary>
     /// Official per-turn output tokens; 0 while the numerator is still unknown.
     ///
-    /// The two exact, independent carriers — the sum of per-response <c>usage.output_tokens</c> and
-    /// the thread-cumulative delta — are combined with max, which guards against a lagging baseline.
+    /// Combine the per-response sum and same-carrier deltas without adding duplicate counts.
+    /// In a recovered suffix, all counts before its usage anchor are excluded.
     /// <c>turn_token_usage</c> is only a last-resort fallback: some Codex builds write the
     /// <i>thread</i> total there rather than the turn total, so it must never win a max().
     /// </summary>
@@ -290,16 +288,17 @@ internal sealed class TpsTracker
     {
         get
         {
-            var exact = Math.Max(_turnOutputFromResponses, _turnOutputFromThreadDelta);
+            var exact = Math.Max(_turnOutputFromResponses,
+                Math.Max(_usageRecordOutput.Delta, _tokenCountOutput.Delta));
             return exact > 0 ? exact : _turnOutputFromTurnUsage;
         }
     }
 
     /// <summary>
     /// Begins (or restarts) a turn. <paramref name="itemsComplete"/> is true only when the caller saw
-    /// this turn's <c>task_started</c> record, which is what makes the denominator trustworthy.
+    /// this turn's <c>task_started</c> record. Otherwise the next usage establishes an anchor.
     /// </summary>
-    public void BeginTurn(string? turnId, bool itemsComplete, long threadCumulativeOutputTokens, bool hasCumulative)
+    public void BeginTurn(string? turnId, bool itemsComplete)
     {
         if (string.Equals(_turnId, turnId, StringComparison.Ordinal) && _turnItemsComplete == itemsComplete)
         {
@@ -308,15 +307,15 @@ internal sealed class TpsTracker
 
         _turnId = turnId;
         _turnItemsComplete = itemsComplete;
+        _hasUsageAnchor = itemsComplete;
         ClearIntervals();
         _firstItemStartMs = null;
         _lastItemEndMs = null;
         _turnOutputFromTurnUsage = 0;
         _turnOutputFromResponses = 0;
         _seenResponseKeys.Clear();
-        _threadOutputAtTurnStart = threadCumulativeOutputTokens;
-        _hasThreadOutputBaseline = hasCumulative;
-        _turnOutputFromThreadDelta = 0;
+        _usageRecordOutput.Anchor();
+        _tokenCountOutput.Anchor();
         _lastFoldGenerationMs = -1;
         _lastFoldOutputTokens = -1;
         _activityAfterMeasurement = false;
@@ -324,7 +323,7 @@ internal sealed class TpsTracker
         _callBoundaryMs = null;
         HasEstimatedTiming = false;
         SampleCount = 0;
-        DisplayTps = null;
+        _measuredTps = null;
         Streaming = true;
     }
 
@@ -374,7 +373,7 @@ internal sealed class TpsTracker
 
     public void ObserveToolArguments(long? createdMs, long? recordedMs)
     {
-        if (!Streaming || !_turnItemsComplete)
+        if (!Streaming || !_hasUsageAnchor)
         {
             return;
         }
@@ -388,10 +387,11 @@ internal sealed class TpsTracker
 
         if (start <= 0 || TpsRules.NormalizeItemDuration(start, end) == 0)
         {
-            // The cumulative numerator will include this call. With no usable window,
-            // dividing it by the remaining text time would inflate every later sample.
+            // This response's numerator has no matching denominator. Re-anchor at its
+            // usage instead of abandoning the rest of a potentially long turn.
             _turnItemsComplete = false;
-            DisplayTps = null;
+            _hasUsageAnchor = false;
+            _measuredTps = null;
             return;
         }
 
@@ -477,58 +477,107 @@ internal sealed class TpsTracker
     }
 
     /// <summary>Official per-turn output total from <c>turn_token_usage.output_tokens</c>.</summary>
-    public void ObserveTurnUsageOutput(long turnOutputTokens) =>
-        _turnOutputFromTurnUsage = Math.Max(_turnOutputFromTurnUsage, turnOutputTokens);
+    public void ObserveTurnUsageOutput(long turnOutputTokens)
+    {
+        if (_turnItemsComplete)
+        {
+            _turnOutputFromTurnUsage = Math.Max(_turnOutputFromTurnUsage, turnOutputTokens);
+        }
+    }
 
     /// <summary>
-    /// Official cumulative thread output tokens. Used to derive the in-flight turn's output as a
-    /// delta, which is exact and needs no deduplication — this is the path that keeps older Codex
-    /// sessions (no token_usage_record at all) correct.
+    /// Compute the delta against a prior reading from the same carrier, never the other one.
     /// </summary>
-    public void ObserveThreadCumulativeOutput(long threadOutputTokens, bool hasCumulative)
+    public bool ObserveThreadCumulativeOutput(string carrier, long output) =>
+        (carrier == "token_usage_record" ? _usageRecordOutput : _tokenCountOutput).Observe(output);
+
+    private sealed class OutputCounter
     {
-        if (!hasCumulative)
+        private long? _latest;
+        private long? _baseline;
+        private bool _resetInWindow;
+
+        public long Delta => !_resetInWindow && _latest is long output && _baseline is long baseline
+            ? Math.Max(0, output - baseline)
+            : 0;
+
+        public void Anchor(bool forgetLatest = false)
         {
-            return;
+            if (forgetLatest)
+            {
+                _latest = null;
+            }
+
+            _baseline = _latest;
+            _resetInWindow = false;
         }
 
-        if (!_hasThreadOutputBaseline)
+        public bool Observe(long output)
         {
-            _threadOutputAtTurnStart = threadOutputTokens;
-            _hasThreadOutputBaseline = true;
-        }
+            if (output < 0 || _latest == output)
+            {
+                return false;
+            }
 
-        _turnOutputFromThreadDelta = Math.Max(0, threadOutputTokens - _threadOutputAtTurnStart);
+            _resetInWindow |= _latest is long previous && output < previous;
+            _latest = output;
+            _baseline ??= output;
+            return output > 0;
+        }
     }
 
     /// <summary>
     /// Per-response official output, deduplicated by response identity. Used only when neither exact
     /// carrier exists, so a repeated token_count event cannot double count.
     /// </summary>
-    public void ObserveResponseOutput(string responseKey, long outputTokens)
+    public bool ObserveResponseOutput(string responseKey, long outputTokens)
     {
         if (outputTokens <= 0)
         {
-            return;
+            return false;
         }
 
         if (!_seenResponseKeys.Add(responseKey))
         {
             DuplicateResponseSamplesIgnored++;
-            return;
+            return false;
         }
 
         _turnOutputFromResponses += outputTokens;
+        return true;
     }
 
     /// <summary>Per-response samples dropped because the same response was reported again.</summary>
     public int DuplicateResponseSamplesIgnored { get; private set; }
 
     /// <summary>Sample at a usage boundary. Duplicate carriers must not consume pending time.</summary>
-    public void RefreshMeasurement()
+    public void RefreshMeasurement(string carrier, bool newUsage)
     {
+        if (!_hasUsageAnchor)
+        {
+            if (newUsage && Streaming && _turnId is not null)
+            {
+                // Skip the possibly truncated first response, in both tokens and time.
+                // Forget the other counter's pre-anchor value: its duplicate may arrive later.
+                _usageRecordOutput.Anchor(forgetLatest: carrier != "token_usage_record");
+                _tokenCountOutput.Anchor(forgetLatest: carrier != "token_count");
+                _turnOutputFromResponses = 0;
+                _turnOutputFromTurnUsage = 0;
+                ClearIntervals();
+                _firstItemStartMs = null;
+                _lastItemEndMs = null;
+                _lastFoldGenerationMs = -1;
+                _lastFoldOutputTokens = -1;
+                _callBoundaryMs = null;
+                _hasUsageAnchor = true;
+                HasEstimatedTiming = true;
+            }
+
+            return;
+        }
+
         var elapsed = MergedModelElapsedMs;
-        if (!_turnItemsComplete || elapsed <= 0)
+        if (!newUsage || elapsed <= 0)
         {
             return;
         }
@@ -556,14 +605,13 @@ internal sealed class TpsTracker
         // A subsequent result (or model item) supplies the next fallback start.
         _callBoundaryMs = null;
         _activityAfterMeasurement = false;
-        DisplayTps = sample;
+        _measuredTps = sample;
         SampleCount++;
     }
 
     /// <summary>Finalises a turn and retains its average as <see cref="LastTurnTps"/>.</summary>
     public void CompleteTurn(long? durationMs, long? ttftMs)
     {
-        RefreshMeasurement();
         if (durationMs is > 0)
         {
             LastTurnDurationMs = durationMs;
@@ -575,14 +623,14 @@ internal sealed class TpsTracker
         }
 
         Streaming = false;
-        LastTurnTps = DisplayTps;
+        LastTurnTps = _measuredTps;
     }
 
     /// <summary>Aborts a turn (turn_aborted) without inventing a final average.</summary>
     public void AbortTurn()
     {
         Streaming = false;
-        LastTurnTps = DisplayTps;
+        LastTurnTps = _measuredTps;
     }
 
     /// <summary>
@@ -594,21 +642,21 @@ internal sealed class TpsTracker
     {
         _turnId = null;
         _turnItemsComplete = false;
+        _hasUsageAnchor = false;
         ClearIntervals();
         _firstItemStartMs = null;
         _lastItemEndMs = null;
         _turnOutputFromTurnUsage = 0;
-        _turnOutputFromThreadDelta = 0;
         _turnOutputFromResponses = 0;
         _seenResponseKeys.Clear();
-        _threadOutputAtTurnStart = 0;
-        _hasThreadOutputBaseline = false;
+        _usageRecordOutput.Anchor(forgetLatest: true);
+        _tokenCountOutput.Anchor(forgetLatest: true);
         _lastFoldGenerationMs = -1;
         _lastFoldOutputTokens = -1;
         _activityAfterMeasurement = false;
         _callBoundaryMs = null;
         HasEstimatedTiming = false;
-        DisplayTps = null;
+        _measuredTps = null;
         LastTurnTps = null;
         SampleCount = 0;
         TtftMs = null;
@@ -617,13 +665,12 @@ internal sealed class TpsTracker
     }
 
     /// <summary>
-    /// True when the displayed value is held rather than final: model-output time has accrued since
-    /// the last sample, or tool / IO work completed after it, so generation has moved on.
+    /// True while waiting on a new turn's first sample or on fresh usage later in a turn.
     /// </summary>
     public bool IsHeld =>
         Streaming
         && DisplayTps is not null
-        && (_activityAfterMeasurement || MergedModelElapsedMs > _lastFoldGenerationMs);
+        && (_measuredTps is null || _activityAfterMeasurement || MergedModelElapsedMs > _lastFoldGenerationMs);
 
     private bool _activityAfterMeasurement;
 }
@@ -866,7 +913,7 @@ internal sealed class RolloutStreamState
     {
         var turnId = GetString(payload, "turn_id");
         CurrentTurnId = turnId;
-        Tps.BeginTurn(turnId, itemsComplete: true, OutputTokens, HasCumulativeUsage);
+        Tps.BeginTurn(turnId, itemsComplete: true);
     }
 
     private void ObserveTaskComplete(JsonElement payload)
@@ -883,16 +930,18 @@ internal sealed class RolloutStreamState
 
     private void ObserveTokenCount(JsonElement payload)
     {
+        const string carrier = "token_count";
         if (!payload.TryGetProperty("info", out var info) || info.ValueKind != JsonValueKind.Object)
         {
             return;
         }
 
+        var newUsage = false;
         if (info.TryGetProperty("total_token_usage", out var total) && total.ValueKind == JsonValueKind.Object)
         {
             // Cumulative for the whole thread. Redundant with token_usage_record on 0.159 and the
             // only carrier on older Codex, so "last one wins in file order" is right for both.
-            ApplyCumulativeUsage(total, "token_count");
+            newUsage = ApplyCumulativeUsage(total, carrier);
         }
 
         if (TryGetLong(info, "model_context_window") is long window && window > 0)
@@ -911,15 +960,16 @@ internal sealed class RolloutStreamState
                 // exists only here. The dedup key is derived from the VALUES rather than from the
                 // carrier: 0.159 emits both carriers with byte-identical usage for one response, so a
                 // carrier-specific key would count every response twice (measured: exactly 2x).
-                Tps.ObserveResponseOutput(ResponseSampleKey(last), lastOutput);
+                newUsage |= Tps.ObserveResponseOutput(ResponseSampleKey(last), lastOutput);
             }
         }
 
-        Tps.RefreshMeasurement();
+        Tps.RefreshMeasurement(carrier, newUsage);
     }
 
     private void ObserveTokenUsageRecord(JsonElement root)
     {
+        const string carrier = "token_usage_record";
         if (!root.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object)
         {
             return;
@@ -930,20 +980,21 @@ internal sealed class RolloutStreamState
         {
             if (!string.Equals(CurrentTurnId, turnId, StringComparison.Ordinal))
             {
-                // A turn whose task_started we never saw: mark it incomplete so its TPS stays unknown.
+                // A turn whose start we never saw: the first usage anchors a partial sample window.
                 CurrentTurnId = turnId;
-                Tps.BeginTurn(turnId, itemsComplete: false, OutputTokens, HasCumulativeUsage);
+                Tps.BeginTurn(turnId, itemsComplete: false);
             }
             else if (Tps.TurnId is null)
             {
-                Tps.BeginTurn(turnId, itemsComplete: false, OutputTokens, HasCumulativeUsage);
+                Tps.BeginTurn(turnId, itemsComplete: false);
             }
         }
 
+        var newUsage = false;
         if (payload.TryGetProperty("thread_token_usage", out var threadUsage)
             && threadUsage.ValueKind == JsonValueKind.Object)
         {
-            ApplyCumulativeUsage(threadUsage, "token_usage_record");
+            newUsage = ApplyCumulativeUsage(threadUsage, carrier);
         }
 
         if (payload.TryGetProperty("turn_token_usage", out var turnUsage)
@@ -964,10 +1015,10 @@ internal sealed class RolloutStreamState
         {
             // "Context used" is the size of the current request, never the conversation total.
             ContextUsedTokens = ReadRequestSize(usage);
-            Tps.ObserveResponseOutput(ResponseSampleKey(usage), GetLong(usage, "output_tokens"));
+            newUsage |= Tps.ObserveResponseOutput(ResponseSampleKey(usage), GetLong(usage, "output_tokens"));
         }
 
-        Tps.RefreshMeasurement();
+        Tps.RefreshMeasurement(carrier, newUsage);
     }
 
     private void ObserveItemCompleted(JsonElement payload)
@@ -976,7 +1027,7 @@ internal sealed class RolloutStreamState
         if (!string.IsNullOrWhiteSpace(turnId) && !string.Equals(CurrentTurnId, turnId, StringComparison.Ordinal))
         {
             CurrentTurnId = turnId;
-            Tps.BeginTurn(turnId, itemsComplete: false, OutputTokens, HasCumulativeUsage);
+            Tps.BeginTurn(turnId, itemsComplete: false);
         }
 
         var itemType = payload.TryGetProperty("item", out var item) && item.ValueKind == JsonValueKind.Object
@@ -1007,17 +1058,19 @@ internal sealed class RolloutStreamState
             TryGetLong(payload, "completed_at_ms") ?? 0);
     }
 
-    private void ApplyCumulativeUsage(JsonElement usage, string carrier)
+    private bool ApplyCumulativeUsage(JsonElement usage, string carrier)
     {
         var total = GetLong(usage, "total_tokens");
         var input = GetLong(usage, "input_tokens");
         var output = GetLong(usage, "output_tokens");
         if (total <= 0 && input <= 0 && output <= 0)
         {
-            return;
+            return false;
         }
 
         var cached = GetLong(usage, "cached_input_tokens");
+        var newOutput = TryGetLong(usage, "output_tokens") is long value
+            && Tps.ObserveThreadCumulativeOutput(carrier, value);
 
         // Every carrier here is CUMULATIVE, so the newest reading simply replaces the previous one.
         // Nothing is ever added, which is what makes a duplicate reading harmless — but it is
@@ -1027,7 +1080,7 @@ internal sealed class RolloutStreamState
             && cached == CachedInputTokens && output == OutputTokens)
         {
             DuplicateUsageReadingsIgnored++;
-            return;
+            return newOutput;
         }
 
         if (Carrier == "none")
@@ -1046,7 +1099,7 @@ internal sealed class RolloutStreamState
         ReasoningOutputTokens = GetLong(usage, "reasoning_output_tokens");
         HasCumulativeUsage = true;
         HasRolloutUsage = true;
-        Tps.ObserveThreadCumulativeOutput(output, hasCumulative: true);
+        return newOutput;
     }
 
     /// <summary>Applies a baseline recovered from state_5.sqlite when the rollout tail had nothing.</summary>

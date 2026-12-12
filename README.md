@@ -90,8 +90,9 @@ formula, is the limit. Practical consequence: treat any reading whose model wind
 * The strip shows the cumulative ratio at each new usage reading, without smoothing.
 * `≈68 tok/s` indicates estimated timing. While held, `~` takes precedence; the details and
   `TPS estimated` diagnostic still identify an estimate.
-* A leading `~` (`⚡ ~192 tok/s`) marks a value that is *held*: generation has moved on (a tool
-  call completed, or more model time accrued) since the value was measured.
+* A leading `~` (`⚡ ~192 tok/s`) marks a *held* value. While a new turn has no sample,
+  the same conversation's previous reading stays visible. A tool call or pending response
+  can also leave a reading held.
 * If it cannot be computed it is `--`. A non-finite, zero or negative value is `--`, and a ratio
   above 100 000 tok/s is refused outright rather than displayed. **Nothing is ever fabricated.**
 
@@ -104,7 +105,7 @@ debug log:
 | state | what the strip shows |
 |---|---|
 | `idle` — no turn seen yet | `-- tok/s` |
-| `waiting` — new turn, no model output yet | `-- tok/s` (never the previous turn's value) |
+| `waiting` — no measurement yet for this turn | the same conversation's previous value with `~`, or `-- tok/s` |
 | `generating` — model output measured, turn live | the live value, updated per response |
 | `generating`, tool running | the last model value is **kept**, never `0 tok/s` |
 | `completed` — turn finished | the turn's final value, retained |
@@ -218,6 +219,10 @@ Two measured traps, both fixed and pinned by the self-test:
   1 GB corpus.
 * With a new conversation the tail read recovers the totals immediately, so restart recovery is
   instant and history-independent.
+* When a switch lands inside a long turn, TPS uses only complete responses after the first
+  observed usage boundary and marks the result as an estimate. If the tail has no usable
+  sample, the TPS search can widen to 16 MB. Cumulative output deltas always compare
+  readings from the same usage carrier.
 * A pin or IPC selection takes precedence. Otherwise the monitor reads `desktop-last-route-v1`
   from the same profile's `.codex-global-state.sqlite`. One unambiguous `/local/<id>` route
   can select an idle chat over a busier one. If missing or ambiguous, it checks non-archived

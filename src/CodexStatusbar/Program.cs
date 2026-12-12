@@ -876,8 +876,7 @@ internal sealed class TokenLogMonitor : IDisposable
             _reader.Initialize();
             if (_reader.TailWasExtended)
             {
-                // The 4 MB fast path found no usage, so the window was widened. Visible in the debug
-                // log because it means the bounded read was not enough for this session.
+                // The 4 MB fast path did not recover usage or a usable partial-turn TPS sample.
                 _reader.State.Warnings.Add($"tail-window-extended:{_reader.TailWindowBytes / (1024 * 1024)}MB");
             }
 
