@@ -392,14 +392,14 @@ Both terms are live UI Automation rectangles. **No absolute coordinate is stored
 window size, moving Codex, maximising it, moving to another monitor or changing the DPI all keep the
 strip 10 DIP from the Context control without anything being recomputed from an observation.
 
-The reference is found in a ladder, and the debug log always says which rung was used:
+In both docked and manual modes the strip hides when the composer has no Context indicator or
+UI Automation reports it offscreen. It returns automatically on a chat page with a visible
+indicator. A dialog that leaves the underlying control exposed to accessibility tools may not
+hide the strip.
 
-| level | source | how it is found |
-|---|---|---|
-| 1 | `uia-context` | the `Image` child of the composer card whose name starts `上下文用量` / `Context usage`, or whose class contains `codex-description`, or which is simply the composer's only `Image` child. **This is what runs in practice.** |
-| 2 | `uia-model` | a `Button` exposing the **ExpandCollapse** pattern, to the right of the Context indicator; its left edge stands in for the Context control's, minus the measured 20 DIP the Context indicator occupies |
-| 3 | `uia-composer` | the composer card itself, with the toolbar row derived from its bottom-right corner |
-| 4 | `window-fallback` | nothing but the Codex window rectangle, plus the same measured bottom-right DIP offsets |
+A thread change invalidates the previous coordinates and starts three fresh discovery passes.
+The first pass cannot paint: it may still see the outgoing thread. While the indicator is
+missing, discovery retries about once per second. Normal polling resumes when it returns.
 
 The composer card is identified structurally — it is the ControlView parent of the `ProseMirror`
 contenteditable — and the model selector by its pattern rather than its name, because its
@@ -619,9 +619,7 @@ Actual strip rect:   (1381, 1390) 312x33
 Clamped:             no
 ```
 
-`Reference source` is one of `uia-context` (normal), `uia-model`, `uia-composer` or
-`window-fallback` — so a Codex update that changes its accessibility tree is visible here instead of
-showing up as a strip that mysteriously moved. In the manual mode the same section reports the anchor
+Successful docking reports `Reference source: uia-context`. In manual mode the same section reports the anchor
 and offset instead, where `Requested` is `anchor + offset` and `Actual` is where the window really is;
 they differ only when `Clamped: yes`, and even then the saved offset is untouched. The section
 deliberately has no colon in its header so tools that parse the metric block are unaffected, and it is
@@ -681,7 +679,7 @@ CodexStatusbar.exe --hotkey-probe out.json      # Ctrl+Alt+Shift+P (fails by des
 ## 6. Verifying the numbers yourself
 
 ```
-CodexStatusbar.exe --self-test fixtures            # 296 checks over the production code (268 without fixtures)
+CodexStatusbar.exe --self-test fixtures            # include the modern and legacy rollout fixtures
 python tools\verify_metrics.py          # real conversations, raw vs derived
 python tools\make_fixtures.py           # deterministic fixtures + assertions
 python tools\verify_tail_recovery.py    # bounded-tail recovery == full parse
@@ -713,8 +711,8 @@ maximises, restores and moves the Codex window and checks the strip's *real* rec
   a 5000 ms `CommandExecution` not changing the result; both carriers; five double-counting
   scenarios; the nine anchors and the 3×3 region rule; 25 resize cycles leaving the saved offset
   untouched; the display clamp never being written back; and the `CodexThemeSource` TOML rules
-  including against the real `config.toml` on this machine. **296 checks with the fixtures, 268
-  without them, currently all passing.**
+  including the active `config.toml`. Docking checks cover focus changes, missing indicators
+  and late UI Automation results from previous threads.
 * **`make_fixtures.py`** writes `fixtures\fixture-modern.jsonl` and `fixtures\fixture-legacy.jsonl`
   and asserts exact expected values. The TPS fixture is built so the answer is exact: Reasoning
   4000 ms + AgentMessage 3000 ms = 7000 ms of model output with a **5000 ms `CommandExecution`
@@ -798,15 +796,9 @@ regenerates it from *your* Codex build (see §9).
 12. **The eye-candy measurements are from one machine.** The halo comparison, the DPI table, the font
     comparison and the resize numbers were produced here (Windows 11, 150 % scaling, Codex
     26.928.3736.0, `--text-sm: 13px`). Re-run the probes to reproduce them on another setup.
-13. **Docking depends on Codex's accessibility tree, which Windows/Chromium only build on demand.**
-    Querying UI Automation is what makes the tree exist; the strip therefore asks for it only while
-    docked, and stops entirely in the manual modes. Measured cost with the tracker running: 31 ms of
-    CPU over 45 s, i.e. 0.069 % of one core — indistinguishable from the previous round. If Codex ever
-    ships with accessibility disabled or renames the composer's DOM, the ladder degrades to
-    `uia-composer` and then to `window-fallback`; `Reference source` in the debug log says which.
-14. **Fallback levels 3 and 4 use measured DIP offsets, not live geometry.** They were taken from one
-    real composer (150 %, light theme, sidebar expanded) and are bottom-right anchored, so they are a
-    graceful degradation rather than an equivalent. Levels 1 and 2 need no such constants.
+13. **Visibility depends on accessibility.** The indicator is recognised by its Chinese or English
+    label, or a percentage on an image with both `icon-xs` and `text-codex-description` classes.
+14. **No estimated position.** The model selector, composer or host window by itself cannot make the strip visible.
 15. **Referencing the UI Automation API costs ~9 MB of exe.** The managed UIA assemblies live in the
     Windows Desktop "WPF" profile, so the build references that profile and then prunes the WPF
     application layer (PresentationFramework and the themes/printing/ribbon assemblies, ~40 MB
@@ -900,7 +892,7 @@ WAITING_FOR_CODEX ── Codex detected ──▶ ATTACHING ── IPC/session o
 |---|---|---|
 | `WAITING_FOR_CODEX` | the process watcher and the tray icon. No IPC reconnect loop, no rollout scan, no `state_5.sqlite` query, no UI Automation, no Codex theme polling | `状态条：Waiting` |
 | `ATTACHING` | the subsystems are started and their readiness probed: retries at 0 / 250 / 500 ms / 1 s / 2 s, then every 2 s | `状态条：Connecting` |
-| `ACTIVE` | everything — IPC conversation routing, the rollout reader, and (in dock mode) the composer tracker | `状态条：Active` |
+| `ACTIVE` | everything — IPC conversation routing, the rollout reader, and the composer tracker | `状态条：Active` |
 | `DETACHING` | teardown — overlay hidden, IPC reader stopped and its conversation forgotten, rollout reader disposed, UIA tracker off | `状态条：Detaching` |
 
 **Codex exiting never ends the process.** The watcher goes back to `WAITING_FOR_CODEX` and waits for
