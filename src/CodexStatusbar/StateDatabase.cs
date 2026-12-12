@@ -75,13 +75,13 @@ internal static class StateDatabase
     }
 
     /// <summary>
-    /// The most recently viewed non-archived thread. This is the documented fallback when the
-    /// Codex IPC pipe is unavailable — never an aggregate across all of ~/.codex.
+    /// Recent desktop root only. A background child can be newer than its parent.
     /// </summary>
     public static StateThreadRecord? TryReadMostRecentThread(string databasePath) =>
         QuerySingle(
             databasePath,
             $"SELECT {ThreadColumns} FROM threads WHERE archived = 0 " +
+            "AND source = 'vscode' AND originator = 'Codex Desktop' AND agent_path IS NULL " +
             "ORDER BY recency_at_ms DESC LIMIT 1",
             null);
 

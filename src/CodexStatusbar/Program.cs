@@ -275,7 +275,9 @@ internal sealed record TokenSnapshot(
     long MergedModelElapsedMs = 0,
     IReadOnlyList<string>? ModelIntervals = null,
     string Carrier = "none",
-    int DedupIgnored = 0)
+    int DedupIgnored = 0,
+    long PairedOutputTokens = 0,
+    long PairedGenerationMs = 0)
 {
     public double? CacheHitPercent => MetricFormat.CacheHitPercent(InputTokens, CachedInputTokens);
 
@@ -289,6 +291,9 @@ internal sealed record TokenSnapshot(
     public long UncachedInputTokens => Math.Max(0, InputTokens - CachedInputTokens);
 
     public bool HasUsage => TotalTokens > 0 || InputTokens > 0 || OutputTokens > 0;
+
+    public bool IsNewChat => Source == "new-chat";
+    public bool HasThread => !string.IsNullOrWhiteSpace(ThreadId);
 }
 
 internal sealed record ActiveThreadRouteStatus(
@@ -716,9 +721,8 @@ internal sealed class CodexIpcActiveThreadMonitor : IDisposable
 /// Resolves the active conversation to a rollout file and keeps an incrementally parsed view of it.
 ///
 /// The active thread comes from the IPC <c>conversationId</c>. Restart recovery reads only the last
-/// 4 MB of that thread's rollout and then tracks appends from that byte offset. If the IPC is down,
-/// the most recently viewed non-archived thread from state_5.sqlite is used instead — never an
-/// aggregate across all of ~/.codex.
+/// 4 MB of that thread's rollout and then tracks appends from that byte offset. The window
+/// must have a confirmed route. Only standalone diagnostic probes may fall back to recency.
 /// </summary>
 internal sealed class TokenLogMonitor : IDisposable
 {
@@ -726,17 +730,26 @@ internal sealed class TokenLogMonitor : IDisposable
 
     private readonly string _sessionRoot;
     private readonly string _stateDatabasePath;
+    private readonly string _indexPath;
+    private readonly SidebarThreadLocator _sidebar = new();
     private readonly FileSystemWatcher? _watcher;
     private readonly ConcurrentQueue<string> _changedPaths = new();
     private readonly ConcurrentDictionary<string, bool> _rootSessionCache = new(StringComparer.OrdinalIgnoreCase);
 
     private RolloutReader? _reader;
     private StateThreadRecord? _stateRecord;
-    private string? _readerPath;
+    private volatile string? _readerPath;
+    private volatile bool _overlayTracking;
+    private int _activeLogDirty;
+    private long _retryDiscoveryAt;
+
+    // FileSystemWatcher callbacks only signal. All parsing and session switches stay
+    // serialized on the same background poller, never on the watcher or UI thread.
+    internal event Action? ActiveLogChanged;
+    internal bool IncludeDiagnostics { get; set; } = true;
     private string? _selectedThreadId;
     private string _selectionSource = "none";
     private string _baselineSource = "none";
-    private string? _cachedSignature;
     private TokenSnapshot? _lastSnapshot;
     private DateTime _lastStateDatabaseQueryUtc = DateTime.MinValue;
 
@@ -749,6 +762,7 @@ internal sealed class TokenLogMonitor : IDisposable
     {
         _sessionRoot = sessionRoot ?? SessionPathResolver.Resolve();
         _stateDatabasePath = stateDatabasePath ?? StateDatabase.ResolvePathForSessionsRoot(_sessionRoot);
+        _indexPath = Path.Combine(Directory.GetParent(_sessionRoot)?.FullName ?? _sessionRoot, "session_index.jsonl");
 
         if (!Directory.Exists(_sessionRoot))
         {
@@ -759,12 +773,12 @@ internal sealed class TokenLogMonitor : IDisposable
         {
             IncludeSubdirectories = true,
             NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName
-                | NotifyFilters.CreationTime | NotifyFilters.Size,
-            EnableRaisingEvents = true
+                | NotifyFilters.CreationTime | NotifyFilters.Size
         };
         _watcher.Changed += OnLogChanged;
         _watcher.Created += OnLogChanged;
-        _watcher.Renamed += (_, eventArgs) => _changedPaths.Enqueue(eventArgs.FullPath);
+        _watcher.Renamed += OnLogChanged;
+        _watcher.EnableRaisingEvents = true;
     }
 
     public long ActiveSessionVersion { get; private set; }
@@ -788,7 +802,22 @@ internal sealed class TokenLogMonitor : IDisposable
     /// <summary>True when the active conversation came from the state_5.sqlite fallback.</summary>
     public bool UsedStateDatabaseFallback => _selectionSource == "sqlite-fallback";
 
-    public TokenSnapshot? Poll(bool forceFullScan = false)
+    public TokenSnapshot PollOverlay(ActiveThreadRouteStatus route, IntPtr window) =>
+        PollOverlay(route, PinActiveSession ? default(SidebarSelection) : _sidebar.Resolve(window, _indexPath));
+
+    internal TokenSnapshot PollOverlay(ActiveThreadRouteStatus route, SidebarSelection page)
+    {
+        _overlayTracking = true;
+        if (!PinActiveSession)
+        {
+            // A connected IPC channel can explicitly report that nothing is selected.
+            PreferredThreadId = route.IsConnected && route.ActiveWindowCount == 1 && !page.IsNewChat
+                ? route.ThreadId : null;
+        }
+        return Poll(overlayPage: page);
+    }
+
+    public TokenSnapshot Poll(bool forceFullScan = false, SidebarSelection? overlayPage = null)
     {
         var preferred = PreferredThreadId;
         var hasPreferred = !string.IsNullOrWhiteSpace(preferred);
@@ -808,6 +837,20 @@ internal sealed class TokenLogMonitor : IDisposable
         {
             // Pinned to one conversation: never follow another.
         }
+        else if (overlayPage?.ThreadId is { } visibleThread)
+        {
+            SelectPreferredRootSession(visibleThread, "sidebar");
+        }
+        else if (overlayPage is { } page)
+        {
+            var source = page.IsNewChat ? "new-chat" : "unresolved";
+            if (_selectedThreadId is not null || _selectionSource != source)
+                SwitchActiveLog(null, null, source);
+            // Another open thread can still be producing events. Nothing in the watcher
+            // queue identifies which chat is on screen. Reopening a chat re-reads its tail.
+            if (!_changedPaths.IsEmpty) _changedPaths.Clear();
+            return BuildSnapshot();
+        }
         else if (forceFullScan
             || _selectedThreadId is null
             || DateTime.UtcNow - _lastStateDatabaseQueryUtc > StateDatabaseRefreshInterval)
@@ -816,10 +859,18 @@ internal sealed class TokenLogMonitor : IDisposable
             SelectFromStateDatabase();
         }
 
-        DrainChangedPaths();
+        if (overlayPage is null && !_changedPaths.IsEmpty) DrainChangedPaths();
         EnsureReader();
         RefreshReader();
 
+        return BuildSnapshot();
+    }
+
+    /// <summary>Read the confirmed log only. Never infer a thread from a file event.</summary>
+    internal TokenSnapshot? PollMetrics()
+    {
+        if (_reader is null || _selectedThreadId is null) return null;
+        RefreshReader();
         return BuildSnapshot();
     }
 
@@ -833,13 +884,14 @@ internal sealed class TokenLogMonitor : IDisposable
 
         try
         {
-            if (_reader.TryUpdate() is RolloutUpdateResult.NeedsReinitialize)
+            var signalled = Interlocked.Exchange(ref _activeLogDirty, 0) != 0;
+            var result = _reader.TryUpdate(signalled);
+            if (result == RolloutUpdateResult.Unchanged) return;
+            _lastSnapshot = null;
+            if (result == RolloutUpdateResult.NeedsReinitialize)
             {
                 _reader.Initialize();
-                if (_reader.RecoveredFromRollout)
-                {
-                    _baselineSource = "rollout-tail";
-                }
+                _baselineSource = _reader.RecoveredFromRollout ? "rollout-tail" : "none";
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -855,9 +907,11 @@ internal sealed class TokenLogMonitor : IDisposable
             return;
         }
 
+        if (_readerPath is null && Environment.TickCount64 < _retryDiscoveryAt) return;
         var path = _readerPath ?? FindRolloutPath(_selectedThreadId);
         if (path is null)
         {
+            _retryDiscoveryAt = Environment.TickCount64 + 800;
             // Brand-new empty conversation: no rollout file yet. Show "-- tok/s", "-- tok", "Cache --"
             // and pick it up as soon as the file appears.
             return;
@@ -875,6 +929,7 @@ internal sealed class TokenLogMonitor : IDisposable
             }
 
             _readerPath = path;
+            _lastSnapshot = null;
             _baselineSource = _reader.RecoveredFromRollout ? "rollout-tail" : "none";
             if (!_reader.RecoveredFromRollout && _stateRecord is not null)
             {
@@ -893,7 +948,23 @@ internal sealed class TokenLogMonitor : IDisposable
         }
     }
 
-    private void OnLogChanged(object sender, FileSystemEventArgs eventArgs) => _changedPaths.Enqueue(eventArgs.FullPath);
+    private void OnLogChanged(object sender, FileSystemEventArgs eventArgs)
+    {
+        var path = _readerPath;
+        if (path is not null && string.Equals(path, eventArgs.FullPath, StringComparison.OrdinalIgnoreCase))
+        {
+            // The dirty bit requests stamp verification. It is not a delivery receipt:
+            // an earlier write may predate the subscription or have arrived while hidden.
+            // The UI scheduler coalesces pending wakes and enforces the read budget.
+            Interlocked.Exchange(ref _activeLogDirty, 1);
+            ActiveLogChanged?.Invoke();
+            return;
+        }
+        // Only an unbound command-line probe performs discovery by change time. A
+        // background chat must never start an overlay read or grow its pending queue.
+        if (!_overlayTracking && path is null)
+            _changedPaths.Enqueue(eventArgs.FullPath);
+    }
 
     private void DrainChangedPaths()
     {
@@ -905,11 +976,7 @@ internal sealed class TokenLogMonitor : IDisposable
                 continue;
             }
 
-            if (_reader is not null && path.Equals(_readerPath, StringComparison.OrdinalIgnoreCase))
-            {
-                RefreshReader();
-            }
-            else if (_selectedThreadId is null && IsRootDesktopSession(path))
+            if (_selectedThreadId is null && IsRootDesktopSession(path))
             {
                 SwitchActiveLog(path, ExtractThreadId(path), "rollout");
             }
@@ -925,11 +992,18 @@ internal sealed class TokenLogMonitor : IDisposable
             // happened before the IPC connection came up — which is the common case, since connecting
             // to the pipe is asynchronous while the state database answers immediately.
             _selectionSource = source;
-            EnsureReader();
             return;
         }
 
-        SwitchActiveLog(FindRolloutPath(threadId, requireDesktopRoot: !IsForcedPin), threadId, source);
+        var record = TryReadStateRecord(threadId);
+        var indexedPath = record?.RolloutPath;
+        var path = indexedPath is not null && File.Exists(indexedPath)
+            && indexedPath.EndsWith(threadId + ".jsonl", StringComparison.OrdinalIgnoreCase)
+            && indexedPath.StartsWith(Path.TrimEndingDirectorySeparator(_sessionRoot) + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase)
+            && (IsForcedPin || IsRootDesktopSession(indexedPath))
+            ? indexedPath : FindRolloutPath(threadId, requireDesktopRoot: !IsForcedPin);
+        SwitchActiveLog(path, threadId, source, record);
     }
 
     /// <summary>Maps a thread id to its rollout file by searching ~/.codex/sessions recursively.</summary>
@@ -975,6 +1049,7 @@ internal sealed class TokenLogMonitor : IDisposable
 
         if (_selectedThreadId?.Equals(record.Id, StringComparison.OrdinalIgnoreCase) == true)
         {
+            _selectionSource = "sqlite-fallback";
             return;
         }
 
@@ -1042,11 +1117,12 @@ internal sealed class TokenLogMonitor : IDisposable
     {
         _selectedThreadId = threadId;
         _selectionSource = source;
-        _stateRecord = record ?? TryReadStateRecord(threadId);
+        _stateRecord = threadId is null ? null : record ?? TryReadStateRecord(threadId);
         _reader = null;
         _readerPath = null;
         _baselineSource = "none";
-        _cachedSignature = null;
+        _retryDiscoveryAt = 0;
+        Interlocked.Exchange(ref _activeLogDirty, 0);
         _lastSnapshot = null;
         ActiveSessionVersion++;
         if (path is not null)
@@ -1075,6 +1151,10 @@ internal sealed class TokenLogMonitor : IDisposable
 
     private TokenSnapshot BuildSnapshot()
     {
+        // Reader update, replacement and chat switch invalidate this reference. On
+        // an unchanged poll do not format strings, enumerate model intervals or allocate.
+        if (_lastSnapshot is { } cachedSnapshot && cachedSnapshot.Source == _selectionSource &&
+            (!IncludeDiagnostics || _codexInfoResolved)) return cachedSnapshot;
         var state = _reader?.State;
         var threadId = _selectedThreadId ?? string.Empty;
         var tracker = state?.Tps;
@@ -1099,11 +1179,11 @@ internal sealed class TokenLogMonitor : IDisposable
 
         var tps = tracker?.DisplayTps;
         var lastTurnTps = tracker?.LastTurnTps;
-        var warnings = state is null ? null : state.Warnings.ToArray();
+        var warnings = state is null || !IncludeDiagnostics ? null : state.Warnings.ToArray();
         var path = _readerPath ?? string.Empty;
 
         // The unioned model-output windows, rendered as "[start,end] [start,end]".
-        var intervals = tracker is null
+        var intervals = tracker is null || !IncludeDiagnostics
             ? null
             : tracker.ModelIntervals
                 .Take(12)
@@ -1117,45 +1197,13 @@ internal sealed class TokenLogMonitor : IDisposable
 
         // Re-detect while Codex is not running, so the debug log starts reporting a PID and version
         // as soon as it starts (and after a Codex restart).
-        if (!_codexInfoResolved || _codexInfo.ProcessId == 0)
+        if (IncludeDiagnostics && (!_codexInfoResolved || _codexInfo.ProcessId == 0))
         {
             _codexInfo = CodexDesktopInfo.Detect();
             _codexInfoResolved = _codexInfo.ProcessId != 0;
         }
 
-        var signature = string.Join(
-            '\u001f',
-            threadId,
-            _selectionSource,
-            path,
-            baselineSource,
-            state?.CurrentTurnId ?? string.Empty,
-            state?.Streaming == true ? "1" : "0",
-            total.ToString(CultureInfo.InvariantCulture),
-            input.ToString(CultureInfo.InvariantCulture),
-            cached.ToString(CultureInfo.InvariantCulture),
-            output.ToString(CultureInfo.InvariantCulture),
-            tracker?.TurnGenerationMs.ToString(CultureInfo.InvariantCulture) ?? "0",
-            tracker?.TurnOutputTokens.ToString(CultureInfo.InvariantCulture) ?? "0",
-            tracker?.TtftMs?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
-            tps is null ? string.Empty : tps.Value.ToString("0.000", CultureInfo.InvariantCulture),
-            lastTurnTps is null ? string.Empty : lastTurnTps.Value.ToString("0.000", CultureInfo.InvariantCulture),
-            tracker?.IsHeld == true ? "1" : "0",
-            _reader?.Offset.ToString(CultureInfo.InvariantCulture) ?? "0",
-            warnings is null ? string.Empty : string.Join(',', warnings),
-            _codexInfo.ProcessId.ToString(CultureInfo.InvariantCulture),
-            _codexInfo.Version,
-            tracker?.StateDescription ?? "idle",
-            tracker?.MergedModelElapsedMs.ToString(CultureInfo.InvariantCulture) ?? "0",
-            state?.Carrier ?? "none",
-            dedupIgnored.ToString(CultureInfo.InvariantCulture));
 
-        if (signature == _cachedSignature && _lastSnapshot is not null)
-        {
-            return _lastSnapshot;
-        }
-
-        _cachedSignature = signature;
         _lastSnapshot = new TokenSnapshot(
             threadId,
             path,
@@ -1166,7 +1214,7 @@ internal sealed class TokenLogMonitor : IDisposable
             state?.ReasoningOutputTokens ?? 0,
             state?.ContextUsedTokens ?? 0,
             state?.ContextWindowTokens ?? 0,
-            SafeGetLastWriteUtc(path),
+            IncludeDiagnostics ? SafeGetLastWriteUtc(path) : DateTime.UtcNow,
             _stateRecord?.Title ?? string.Empty,
             state?.CurrentTurnId,
             state?.Streaming == true,
@@ -1188,7 +1236,9 @@ internal sealed class TokenLogMonitor : IDisposable
             tracker?.MergedModelElapsedMs ?? 0,
             intervals,
             state?.Carrier ?? "none",
-            dedupIgnored);
+            dedupIgnored,
+            tracker?.PairedOutputTokens ?? 0,
+            tracker?.PairedGenerationMs ?? 0);
         return _lastSnapshot;
     }
 
@@ -1279,14 +1329,7 @@ internal static class HeadlessRunner
         if (string.IsNullOrWhiteSpace(options.ForcedThreadId))
         {
             var route = routeMonitor.GetStatus();
-            if (!string.IsNullOrWhiteSpace(route.ThreadId))
-            {
-                monitor.PreferredThreadId = route.ThreadId;
-            }
-            else if (!route.IsConnected)
-            {
-                monitor.PreferredThreadId = null;
-            }
+            monitor.PreferredThreadId = route.IsConnected ? route.ThreadId : null;
         }
 
         var snapshot = monitor.Poll();

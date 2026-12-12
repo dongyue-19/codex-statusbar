@@ -24,7 +24,7 @@ internal static class RenderProbe
         PropertyNameCaseInsensitive = true
     };
 
-    private const string CapsuleText = "⚡ 113 tok/s   ·   7.7M tok   ·   Cache 97%";
+    private static readonly string CapsuleText = OverlayPresentationBuilder.BuildCapsuleText(BuildSnapshot());
 
     public static int Run(string outputDirectory)
     {
@@ -75,6 +75,7 @@ internal static class RenderProbe
         var report = new
         {
             CapsuleText,
+            FrameChecks = VerifySurfaceReuse(),
             Surface = "32bppPArgb + UpdateLayeredWindow (WS_EX_LAYERED)",
             TextRasterizer = "GDI+ DrawString, TextRenderingHint.AntiAlias (grayscale)",
             Cases = cases,
@@ -101,6 +102,58 @@ internal static class RenderProbe
         }
 
         return 0;
+    }
+
+    // Real, never-shown layered HWND. A paint counter on the production blit path
+    // distinguishes one actual redraw from setting a dirty flag several times.
+    private static object VerifySurfaceReuse()
+    {
+        using var form = new TokenStripForm();
+        _ = form.Handle;
+        var snapshot = BuildSnapshot();
+        static OverlayPresentation Show(TokenSnapshot value) => OverlayPresentationBuilder.Create(
+            value, DisplayField.Tps, DisplayField.Total, DisplayFieldRules.PrimaryStripMask);
+        form.SetPresentation(Show(snapshot));
+        var layout = CalculateLayout(form, 144, new IntRect(0, 0, 2560, 1400));
+        form.ApplyLayout(layout);
+        form.RefreshSurface();
+        var paints = form.SurfaceBlitCount;
+        var measures = form.WidthMeasurementCount;
+        var writes = form.SetWindowPosCallCount;
+        for (var i = 1; i <= 30; i++)
+        {
+            using var frame = form.DeferSurfaceUpdates();
+            form.SetPresentation(Show(snapshot with { UpdatedAtUtc = snapshot.UpdatedAtUtc.AddSeconds(i) }));
+            _ = form.MeasureCapsuleWidthsDip(144);
+            layout = layout with { WindowBounds = layout.WindowBounds with { X = layout.WindowBounds.X + 2 } };
+            form.ApplyLayout(layout);
+            form.RefreshSurface();
+        }
+        var moves = form.SetWindowPosCallCount - writes;
+        var repaints = form.SurfaceBlitCount - paints;
+        var remeasures = form.WidthMeasurementCount - measures;
+        using (form.DeferSurfaceUpdates())
+        {
+            form.SetPresentation(Show(snapshot with { Tps = 217.5 }));
+            using (form.DeferSurfaceUpdates())
+            {
+                form.SetCapsuleVariant(1);
+                form.ApplyLayout(layout with { ScalePercent = 90 });
+                form.RefreshSurface();
+            }
+            _ = form.MeasureCapsuleWidthsDip(144);
+            _ = form.MeasureCapsuleWidthsDip(144);
+        }
+        var framePaints = form.SurfaceBlitCount - paints - repaints;
+        var frameMeasures = form.WidthMeasurementCount - measures - remeasures;
+        _ = form.MeasureCapsuleWidthsDip(192);
+        var afterDpi = form.WidthMeasurementCount - measures - remeasures - frameMeasures;
+        if (paints < 1 || moves != 30 || repaints != 0 || remeasures != 0 ||
+            framePaints != 1 || frameMeasures != 1 || afterDpi != 1)
+            throw new InvalidOperationException(
+                $"Surface reuse failed: {paints} initial blits, {moves} moves, {repaints} extra blits, " +
+                $"{remeasures} extra measures, {framePaints} frame blits, {frameMeasures} frame measures, {afterDpi} DPI measures.");
+        return new { moves, repaints, remeasures, framePaints, frameMeasures, afterDpi };
     }
 
     private static string Name(OverlayThemeKind kind) =>
@@ -548,6 +601,7 @@ internal static class RenderProbe
         Streaming: true,
         Tps: 113.4,
         LastTurnTps: 113.4,
+        TtftMs: 7576,
         TpsHeld: false);
 
     /// <summary>

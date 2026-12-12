@@ -1,5 +1,7 @@
 # CodexStatusbar
 
+> **1.0.0-rc3.ttft.4 预览版**支持首字延迟、空白会话清零、分屏跟随和按日志变化更新速度。请从本分支源码构建。见[使用说明](docs/TTFT.md)、[测速与 CPU 测试](tools/metrics-bench/README.md)及[定位测试记录](tools/dock-bench/README.md)。下方的发布链接和截图对应上游 v1.0.0-rc3。
+
 **简体中文** · [English](README.md)
 
 ![CodexStatusbar 停靠在 Codex 输入框底栏、Context 指示器左侧](docs/images/docked-strip.png)

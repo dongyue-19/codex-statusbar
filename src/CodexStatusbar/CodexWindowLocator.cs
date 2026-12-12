@@ -110,6 +110,22 @@ internal static class CodexWindowLocator
         out NativeRectangle value,
         int valueSize);
 
+    // The caller has already confirmed this host. Avoid a process and window enumeration
+    // on every frame of an internal pane animation.
+    internal static bool IsForegroundHost(IntPtr handle) =>
+        handle != IntPtr.Zero && GetAncestor(GetForegroundWindow(), GaRoot) == handle;
+
+    internal static bool IsSameForegroundTarget(CodexWindowTarget target)
+    {
+        var handle = target.HostWindow.Handle;
+        if (!IsForegroundHost(handle) || !ConfirmedTargets.TryGetValue(target, out var confirmed) ||
+            IsIconic(handle) || !IsWindowVisible(handle)) return false;
+        GetWindowThreadProcessId(handle, out var pid);
+        return IsKnownTargetIdentityValid(confirmed.HostHandle, confirmed.ProcessId, handle.ToInt64(), pid)
+            && HostWindowSampler.TryReadWindowRect(handle, out var bounds)
+            && bounds == target.HostWindow.WindowBounds;
+    }
+
     public static bool TryGetForegroundCodexTarget(out CodexWindowTarget target)
     {
         target = null!;

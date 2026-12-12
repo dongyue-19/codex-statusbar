@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>CodexStatusbar</AssemblyName>
     <RootNamespace>CodexStatusbar</RootNamespace>
-    <Version>1.0.0-rc3</Version>
+    <Version>1.0.0-rc3.ttft.4</Version>
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
     <FileVersion>1.0.0.0</FileVersion>
     <Product>CodexStatusbar</Product>
@@ -20,7 +20,7 @@
     -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Authors>soleillevant0125; CodexStatusbar contributors</Authors>
-    <Description>A read-only 3-metric Windows status strip (TPS / total tokens / cache hit) for Codex Desktop.</Description>
+    <Description>Windows status strip for Codex Desktop with TPS, TTFT, total tokens and cache hit rate.</Description>
     <RepositoryUrl>https://github.com/dongyue-19/codex-statusbar</RepositoryUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PublishSingleFile Condition="'$(RuntimeIdentifier)' != ''">true</PublishSingleFile>

@@ -63,8 +63,10 @@ internal static class MetricFormat
             return "--";
         }
 
-        var rounded = Math.Round(tps!.Value, MidpointRounding.AwayFromZero)
-            .ToString("0", CultureInfo.InvariantCulture);
+        var speed = tps!.Value;
+        var rounded = speed < 0.1 ? "<0.1" : speed < 99.95
+            ? Math.Round(speed, 1, MidpointRounding.AwayFromZero).ToString("0.0", CultureInfo.InvariantCulture)
+            : Math.Round(speed, MidpointRounding.AwayFromZero).ToString("0", CultureInfo.InvariantCulture);
         return isHeld ? "~" + rounded : rounded;
     }
 
@@ -76,10 +78,17 @@ internal static class MetricFormat
             ? "--"
             : MetricFormat.FormatTps(1000d * tokens / milliseconds, isHeld: false);
 
-    public static string FormatSeconds(double? milliseconds) =>
-        milliseconds is null or < 0
-            ? "--"
-            : (milliseconds.Value / 1000d).ToString("0.00", CultureInfo.InvariantCulture) + " s";
+    public static string FormatTtft(double? milliseconds)
+    {
+        if (milliseconds is not double ms || !double.IsFinite(ms) || ms < 0)
+        {
+            return "--";
+        }
+
+        return ms < 1000
+            ? ms.ToString("0", CultureInfo.InvariantCulture) + "ms"
+            : (ms / 1000d).ToString("0.00", CultureInfo.InvariantCulture) + "s";
+    }
 
     /// <summary>A TPS is only reported when it is finite and strictly positive — never 0, never NaN.</summary>
     public static bool IsUsableTps(double? tps) =>
@@ -122,8 +131,8 @@ internal static class MetricFormat
 /// </summary>
 internal static class TpsRules
 {
-    /// <summary>EMA weight for the newest sample. ~1/0.35 = 2.9 samples of effective memory.</summary>
-    public const double SmoothingAlpha = 0.35;
+    public const int RecentWindowMs = 4000;
+    public const int MinimumSampleMs = 250;
 
     /// <summary>A single model-output item longer than this is suspect and contributes nothing.</summary>
     public const long MaximumItemDurationMs = 600_000;
@@ -151,13 +160,40 @@ internal static class TpsRules
     }
 }
 
+/// <summary>Append-optimised interval union. Fetching the total never sorts or rescans history.</summary>
+internal sealed class OutputIntervals
+{
+    private readonly List<(long Start, long End)> _ranges = [];
+    public IReadOnlyList<(long Start, long End)> Ranges => _ranges;
+    public long Elapsed { get; private set; }
+    public void Clear() { _ranges.Clear(); Elapsed = 0; }
+
+    public void Add(long start, long end)
+    {
+        if (end <= start) return;
+        var index = _ranges.Count;
+        while (index > 0 && _ranges[index - 1].End >= start) index--;
+        var next = index;
+        while (next < _ranges.Count && _ranges[next].Start <= end)
+        {
+            var old = _ranges[next++];
+            start = Math.Min(start, old.Start);
+            end = Math.Max(end, old.End);
+            Elapsed -= old.End - old.Start;
+        }
+        if (next > index) _ranges.RemoveRange(index, next - index);
+        _ranges.Insert(index, (start, end));
+        Elapsed += end - start;
+    }
+}
+
 /// <summary>
 /// Derives tokens-per-second from <b>official</b> token counts only. Tokens are never estimated from
 /// characters and TPS is never fabricated: anything that cannot be computed stays <c>null</c> and
 /// renders as "--".
 ///
-///   turnTps  = 1000 * sum(official output_tokens for this turn) / sum(generation_ms for this turn)
-///   liveTps  = the same ratio over the turn currently in flight
+///   turnTps  = 1000 * paired output / union of paired generation windows
+///   liveTps  = time-weighted rate over the most recent four seconds of measured output
 ///   heldTps  = the last measured value while that turn is still generating (shown with "~")
 ///   lastTurn = the final value, retained after the turn completes instead of resetting to "--"
 /// </summary>
@@ -171,11 +207,16 @@ internal sealed class TpsTracker
     /// rather than summed: two items covering [0 s,5 s] and [4 s,10 s] are 10 s of model activity,
     /// not 5 s + 6 s = 11 s.
     /// </summary>
-    private readonly List<(long Start, long End)> _rawIntervals = [];
-
-    private readonly List<(long Start, long End)> _mergedIntervals = [];
-
-    private bool _intervalsDirty;
+    private readonly OutputIntervals _all = new();
+    private readonly OutputIntervals _paired = new();
+    private readonly OutputIntervals _pendingReasoning = new();
+    private readonly HashSet<(long Start, long End)> _seenMessages = [];
+    private readonly List<(long Start, long End, double Tokens)> _recent = [];
+    private bool _missingTextCount;
+    private bool _hasTimedSource;
+    private long _pairedTokens;
+    public long PairedOutputTokens => _pairedTokens;
+    public long PairedGenerationMs => _paired.Elapsed;
 
     // Turn identity and denominator (model-output time only).
     private string? _turnId;
@@ -183,17 +224,14 @@ internal sealed class TpsTracker
     private long? _lastItemEndMs;
     private bool _turnItemsComplete;
 
-    // Numerator. Three official carriers are tracked independently. The two exact ones
-    // (turn_token_usage and the thread-cumulative delta) are combined with max; the per-response
-    // sum is only used when neither exact carrier is available, so repeat events can never inflate it.
+    // Official totals remain independent from paired throughput. The response sum and
+    // thread delta take precedence over turn_token_usage on legacy builds.
     private long _turnOutputFromTurnUsage;
     private long _turnOutputFromThreadDelta;
     private long _turnOutputFromResponses;
     private long _threadOutputAtTurnStart;
     private bool _hasThreadOutputBaseline;
 
-    // Smoothing.
-    private double? _ema;
     private long _lastFoldGenerationMs = -1;
     private long _lastFoldOutputTokens = -1;
 
@@ -209,33 +247,13 @@ internal sealed class TpsTracker
     /// Reasoning/AgentMessage window. Overlaps are counted once. Tool, IO and user time are
     /// not represented at all because those items are never recorded here.
     /// </summary>
-    public long MergedModelElapsedMs
-    {
-        get
-        {
-            EnsureMerged();
-            long total = 0;
-            foreach (var (start, end) in _mergedIntervals)
-            {
-                total += end - start;
-            }
-
-            return total;
-        }
-    }
+    public long MergedModelElapsedMs => _all.Elapsed;
 
     /// <summary>The unioned windows, for the debug log's "Model intervals" lines.</summary>
-    public IReadOnlyList<(long Start, long End)> ModelIntervals
-    {
-        get
-        {
-            EnsureMerged();
-            return _mergedIntervals;
-        }
-    }
+    public IReadOnlyList<(long Start, long End)> ModelIntervals => _all.Ranges;
 
     /// <summary>How many raw windows were observed before unioning (diagnostic).</summary>
-    public int RawIntervalCount => _rawIntervals.Count;
+    public int RawIntervalCount { get; private set; }
 
     public long? FirstItemStartMs => _firstItemStartMs;
 
@@ -273,7 +291,7 @@ internal sealed class TpsTracker
 
     public long? LastTurnDurationMs { get; private set; }
 
-    /// <summary>How many official measurements have been folded into the EMA.</summary>
+    /// <summary>Number of valid samples received in this turn.</summary>
     public int SampleCount { get; private set; }
 
     /// <summary>
@@ -326,10 +344,8 @@ internal sealed class TpsTracker
         _lastFoldOutputTokens = -1;
         _activityAfterMeasurement = false;
 
-        // The EMA is reseeded every turn. That keeps smoothing to well under three samples of
-        // history (alpha 0.35 alone is already ~2.9), so a fresh turn reports its own rate instead
-        // of lagging behind the previous one, while jitter inside a turn is still damped.
-        _ema = null;
+        RawLastSample = null;
+        SampleCount = 0;
         SmoothedTps = null;
         Streaming = true;
     }
@@ -353,7 +369,8 @@ internal sealed class TpsTracker
         var duration = TpsRules.NormalizeItemDuration(startedAtMs, completedAtMs);
         if (duration > 0)
         {
-            AddInterval(startedAtMs, startedAtMs + duration);
+            _all.Add(startedAtMs, startedAtMs + duration);
+            RawIntervalCount++;
         }
 
         if (startedAtMs > 0 && (_firstItemStartMs is null || startedAtMs < _firstItemStartMs))
@@ -367,80 +384,106 @@ internal sealed class TpsTracker
         }
     }
 
-    private void AddInterval(long start, long end)
-    {
-        _rawIntervals.Add((start, end));
-
-        // Bound the list: once it is large, collapse it in place. Unioning is idempotent, so
-        // replacing the raw windows with their merged form loses nothing.
-        if (_rawIntervals.Count > 4096)
-        {
-            EnsureMerged();
-            _rawIntervals.Clear();
-            _rawIntervals.AddRange(_mergedIntervals);
-            _mergedIntervals.Clear();
-        }
-
-        _intervalsDirty = true;
-    }
-
     private void ClearIntervals()
     {
-        _rawIntervals.Clear();
-        _mergedIntervals.Clear();
-        _intervalsDirty = false;
+        _all.Clear();
+        _paired.Clear();
+        _pendingReasoning.Clear();
+        _seenMessages.Clear();
+        _recent.Clear();
+        _hasTimedSource = _missingTextCount = false;
+        _pairedTokens = RawIntervalCount = 0;
     }
 
-    /// <summary>
-    /// Sorts and merges the raw windows into a disjoint, ascending set. Two windows that touch or
-    /// overlap (next.Start &lt;= current.End) become one, which is what makes the total a true
-    /// union instead of a sum of durations.
-    /// </summary>
-    private void EnsureMerged()
+    internal void ObserveTimedItem(long start, long end, bool reasoning, long? count)
     {
-        if (!_intervalsDirty)
+        var duration = TpsRules.NormalizeItemDuration(start, end);
+        if (duration <= 0) return;
+        ObserveModelOutputItem(start, end);
+        if (reasoning)
         {
+            _pendingReasoning.Add(start, end);
             return;
         }
 
-        _rawIntervals.Sort(static (left, right) => left.Start.CompareTo(right.Start));
-        _mergedIntervals.Clear();
-
-        long currentStart = 0;
-        long currentEnd = 0;
-        var open = false;
-
-        foreach (var interval in _rawIntervals)
+        if (count is not > 0)
         {
-            if (!open)
-            {
-                currentStart = interval.Start;
-                currentEnd = interval.End;
-                open = true;
-                continue;
-            }
-
-            if (interval.Start <= currentEnd)
-            {
-                if (interval.End > currentEnd)
-                {
-                    currentEnd = interval.End;
-                }
-            }
-            else
-            {
-                _mergedIntervals.Add((currentStart, currentEnd));
-                currentStart = interval.Start;
-                currentEnd = interval.End;
-            }
+            _missingTextCount = true;
+            return;
         }
+        if (!_seenMessages.Add((start, end))) return;
+        if (!AcceptTimedSource(count.Value, duration)) return;
+        _paired.Add(start, end);
+        AddPaired(count.Value, duration, end);
+    }
 
-        if (open)
+    // An item is not a response. One response can have several reasoning items, followed
+    // by a single usage record and a second carrier replaying the very same counts.
+    private void CloseResponse(long reasoningTokens)
+    {
+        if (!_missingTextCount && reasoningTokens > 0 && _pendingReasoning.Elapsed > 0
+            && AcceptTimedSource(reasoningTokens, _pendingReasoning.Elapsed))
         {
-            _mergedIntervals.Add((currentStart, currentEnd));
+            foreach (var interval in _pendingReasoning.Ranges)
+                _paired.Add(interval.Start, interval.End);
+            AddPaired(reasoningTokens, _pendingReasoning.Elapsed, _pendingReasoning.Ranges[^1].End,
+                _pendingReasoning);
         }
+        _pendingReasoning.Clear();
+        _missingTextCount = false;
+        RefreshMeasurement();
+    }
 
-        _intervalsDirty = false;
+    private bool AcceptTimedSource(long tokens, long ms)
+    {
+        if (!_hasTimedSource)
+        {
+            // Do not mix a legacy full-output rate with timed text/reasoning rates.
+            _hasTimedSource = true;
+            _recent.Clear();
+            SmoothedTps = RawLastSample = null;
+        }
+        // Very short timestamps are quantised; suppress single-millisecond spikes.
+        return _turnItemsComplete && ms >= 20 && tokens <= ms * 2d;
+    }
+
+    private void AddPaired(long tokens, long duration, long end, OutputIntervals? windows = null)
+    {
+        _pairedTokens += tokens;
+        _lastFoldGenerationMs = _all.Elapsed;
+        _lastFoldOutputTokens = TurnOutputTokens;
+        _activityAfterMeasurement = false;
+        if (windows is null)
+            _recent.Add((end - duration, end, tokens));
+        else
+            foreach (var interval in windows.Ranges)
+                _recent.Add((interval.Start, interval.End, tokens * (double)(interval.End - interval.Start) / duration));
+
+        // Locate the four-second cutoff on the UNION. This works even when reasoning
+        // arrives after text or overlaps it. Tool gaps do not consume the budget.
+        var time = Math.Min(_paired.Elapsed, TpsRules.RecentWindowMs);
+        if (time < TpsRules.MinimumSampleMs) return;
+        var remaining = time;
+        var cutoff = 0L;
+        for (var i = _paired.Ranges.Count - 1; i >= 0 && remaining > 0; i--)
+        {
+            var range = _paired.Ranges[i];
+            cutoff = Math.Max(range.Start, range.End - remaining);
+            remaining -= range.End - cutoff;
+        }
+        var retained = 0;
+        double output = 0;
+        for (var i = 0; i < _recent.Count; i++)
+        {
+            var part = _recent[i];
+            if (part.End <= cutoff) continue;
+            _recent[retained++] = part;
+            output += part.Tokens * (part.End - Math.Max(part.Start, cutoff)) / (part.End - part.Start);
+        }
+        if (retained < _recent.Count) _recent.RemoveRange(retained, _recent.Count - retained);
+        RawLastSample = 1000d * tokens / duration;
+        SmoothedTps = 1000d * output / time;
+        SampleCount++;
     }
 
     /// <summary>Official per-turn output total from <c>turn_token_usage.output_tokens</c>.</summary>
@@ -469,31 +512,41 @@ internal sealed class TpsTracker
     }
 
     /// <summary>
-    /// Per-response official output, deduplicated by response identity. Used only when neither exact
-    /// carrier exists, so a repeated token_count event cannot double count.
+    /// Per-response official output, deduplicated across both carriers.
     /// </summary>
-    public void ObserveResponseOutput(string responseKey, long outputTokens)
+    public void ObserveResponseOutput(string responseKey, long outputTokens) =>
+        AddResponseOutput(responseKey, outputTokens);
+
+    internal void ObserveTimedUsage(string responseKey, long outputTokens, long reasoningTokens)
+    {
+        if (AddResponseOutput(responseKey, outputTokens))
+            CloseResponse(reasoningTokens);
+    }
+
+    private bool AddResponseOutput(string responseKey, long outputTokens)
     {
         if (outputTokens <= 0)
         {
-            return;
+            return false;
         }
 
         if (!_seenResponseKeys.Add(responseKey))
         {
             DuplicateResponseSamplesIgnored++;
-            return;
+            return false;
         }
 
         _turnOutputFromResponses += outputTokens;
+        return true;
     }
 
     /// <summary>Per-response samples dropped because the same response was reported again.</summary>
     public int DuplicateResponseSamplesIgnored { get; private set; }
 
-    /// <summary>Folds a fresh measurement into the EMA when either side of the ratio advanced.</summary>
+    /// <summary>Legacy fallback. Never divide an old token count by a newly arrived time window.</summary>
     public void RefreshMeasurement()
     {
+        if (_hasTimedSource) return;
         var elapsed = MergedModelElapsedMs;
         if (!_turnItemsComplete || elapsed <= 0)
         {
@@ -506,7 +559,7 @@ internal sealed class TpsTracker
             return;
         }
 
-        if (elapsed == _lastFoldGenerationMs && output == _lastFoldOutputTokens)
+        if (elapsed <= _lastFoldGenerationMs || output <= _lastFoldOutputTokens)
         {
             return;
         }
@@ -522,10 +575,7 @@ internal sealed class TpsTracker
         _activityAfterMeasurement = false;
         RawLastSample = sample;
         SampleCount++;
-        _ema = _ema is null
-            ? sample
-            : (TpsRules.SmoothingAlpha * sample) + ((1 - TpsRules.SmoothingAlpha) * _ema.Value);
-        SmoothedTps = MetricFormat.IsUsableTps(_ema) ? _ema : null;
+        SmoothedTps = sample;
     }
 
     /// <summary>Finalises a turn and retains its average as <see cref="LastTurnTps"/>.</summary>
@@ -537,11 +587,13 @@ internal sealed class TpsTracker
             LastTurnDurationMs = durationMs;
         }
 
-        if (ttftMs is not null)
-        {
-            TtftMs = ttftMs;
-        }
+        // While streaming we can label the previous completed turn. Once this turn
+        // ends, a missing measurement must never masquerade as its own TTFT.
+        TtftMs = ttftMs is >= 0 ? ttftMs : null;
 
+        if (_hasTimedSource)
+            SmoothedTps = _paired.Elapsed >= TpsRules.MinimumSampleMs
+                ? 1000d * _pairedTokens / _paired.Elapsed : null;
         Streaming = false;
         LastTurnTps = SmoothedTps;
     }
@@ -549,6 +601,7 @@ internal sealed class TpsTracker
     /// <summary>Aborts a turn (turn_aborted) without inventing a final average.</summary>
     public void AbortTurn()
     {
+        TtftMs = null;
         Streaming = false;
         LastTurnTps = SmoothedTps;
     }
@@ -574,7 +627,6 @@ internal sealed class TpsTracker
         _lastFoldGenerationMs = -1;
         _lastFoldOutputTokens = -1;
         _activityAfterMeasurement = false;
-        _ema = null;
         SmoothedTps = null;
         LastTurnTps = null;
         RawLastSample = null;
@@ -680,11 +732,14 @@ internal sealed class RolloutStreamState
 
     public void ObserveLine(string line)
     {
-        if (string.IsNullOrWhiteSpace(line))
-        {
-            return;
-        }
+        if (!string.IsNullOrWhiteSpace(line))
+            ObserveUtf8(System.Text.Encoding.UTF8.GetBytes(line));
+    }
 
+    // The document is disposed before the underlying tail/append buffer can be reused.
+    internal void ObserveUtf8(ReadOnlyMemory<byte> line)
+    {
+        if (line.IsEmpty) return;
         LineCount++;
         JsonDocument document;
         try
@@ -708,27 +763,12 @@ internal sealed class RolloutStreamState
                 return;
             }
 
-            var recordType = typeElement.GetString() ?? string.Empty;
-            switch (recordType)
-            {
-                case "session_meta":
-                    ObserveSessionMeta(root);
-                    break;
-                case "token_usage_record":
-                    ObserveTokenUsageRecord(root);
-                    break;
-                case "event_msg":
-                    ObserveEventMessage(root);
-                    break;
-                case "turn_context":
-                case "response_item":
-                case "world_state":
-                case "compacted":
-                    break;
-                default:
-                    Warnings.Add("record:" + recordType);
-                    break;
-            }
+            if (typeElement.ValueEquals("event_msg")) ObserveEventMessage(root);
+            else if (typeElement.ValueEquals("token_usage_record")) ObserveTokenUsageRecord(root);
+            else if (typeElement.ValueEquals("session_meta")) ObserveSessionMeta(root);
+            else if (!typeElement.ValueEquals("response_item") && !typeElement.ValueEquals("turn_context")
+                && !typeElement.ValueEquals("world_state") && !typeElement.ValueEquals("compacted"))
+                Warnings.Add("record:" + typeElement.GetString());
         }
     }
 
@@ -839,7 +879,7 @@ internal sealed class RolloutStreamState
                 // exists only here. The dedup key is derived from the VALUES rather than from the
                 // carrier: 0.159 emits both carriers with byte-identical usage for one response, so a
                 // carrier-specific key would count every response twice (measured: exactly 2x).
-                Tps.ObserveResponseOutput(ResponseSampleKey(last), lastOutput);
+                Tps.ObserveTimedUsage(ResponseSampleKey(last), lastOutput, GetLong(last, "reasoning_output_tokens"));
             }
         }
 
@@ -892,7 +932,8 @@ internal sealed class RolloutStreamState
         {
             // "Context used" is the size of the current request, never the conversation total.
             ContextUsedTokens = ReadRequestSize(usage);
-            Tps.ObserveResponseOutput(ResponseSampleKey(usage), GetLong(usage, "output_tokens"));
+            Tps.ObserveTimedUsage(ResponseSampleKey(usage), GetLong(usage, "output_tokens"),
+                GetLong(usage, "reasoning_output_tokens"));
         }
 
         Tps.RefreshMeasurement();
@@ -929,10 +970,10 @@ internal sealed class RolloutStreamState
             return;
         }
 
-        Tps.ObserveModelOutputItem(
-            TryGetLong(payload, "started_at_ms") ?? 0,
-            TryGetLong(payload, "completed_at_ms") ?? 0);
-        Tps.RefreshMeasurement();
+        if (TryGetLong(payload, "started_at_ms") is long start &&
+            TryGetLong(payload, "completed_at_ms") is long end)
+            Tps.ObserveTimedItem(start, end, itemType.Equals("Reasoning", StringComparison.OrdinalIgnoreCase),
+                TryGetLong(payload, "content_token_count"));
     }
 
     private void ApplyCumulativeUsage(JsonElement usage, string carrier)
@@ -1009,13 +1050,12 @@ internal sealed class RolloutStreamState
     }
 
     /// <summary>
-    /// Carrier-independent identity of one official model response, built from its own usage values.
-    /// Both carriers report identical values for a response, and repeated events repeat them too, so
-    /// this key makes the per-response numerator immune to double counting.
+    /// Both carriers report a single cumulative output position for a given response.
+    /// This also distinguishes two genuine responses with otherwise identical usage values.
     /// </summary>
-    private static string ResponseSampleKey(JsonElement usage) => string.Create(
+    private string ResponseSampleKey(JsonElement usage) => string.Create(
         CultureInfo.InvariantCulture,
-        $"{GetLong(usage, "input_tokens")}:{GetLong(usage, "cached_input_tokens")}:"
+        $"{OutputTokens}:{GetLong(usage, "input_tokens")}:{GetLong(usage, "cached_input_tokens")}:"
         + $"{GetLong(usage, "output_tokens")}:{GetLong(usage, "total_tokens")}");
 
     /// <summary>True when two usage objects carry the same official counts.</summary>

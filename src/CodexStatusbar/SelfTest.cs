@@ -71,6 +71,18 @@ internal static class SelfTest
         Section("TPS state machine");
         RunStateMachine(stdout);
 
+        Section("fast metrics, timed token windows and incremental reader");
+        TpsMeasurementChecks.Verify();
+        RolloutReaderChecks.Verify();
+        Check("no fast timer during idle", MetricsCadence.Delay(false, false, 0), -1L);
+        Check("delayed notification can wake immediately", MetricsCadence.Delay(true, false, 80), 0L);
+        Check("rapid notifications coalesce", MetricsCadence.Delay(true, true, 7), 43L);
+        Check("live stream checks at 125ms", MetricsCadence.Delay(false, true, 0), 125L);
+        Check("no busy loop if a read was slow", MetricsCadence.Delay(false, true, 500), 50L);
+
+        Section("desktop selection: blank chat, missing identity, history and independent file events");
+        RunDesktopSelection();
+
         Section("overlay presentation: transparency, shadow, position model");
         RunOverlayPresentation(stdout);
 
@@ -180,9 +192,30 @@ internal static class SelfTest
             CodexThemeSource.Parse(["appearanceTheme = \"solarized\""]), CodexThemeKind.Unknown);
         Check("Codex theme: a trailing comment is tolerated",
             CodexThemeSource.Parse(["appearanceTheme = \"light\"  # or dark"]), CodexThemeKind.Light);
-        Check("Codex theme: the real config file on this machine parses",
-            CodexThemeSource.Read(CodexThemeSource.DefaultConfigPath) != CodexThemeKind.Unknown,
-            true);
+        // Real installations can inherit Windows' theme and omit appearanceTheme altogether.
+        // Exercise the file reader without depending on or touching the user's config.
+        var config = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(config, "[desktop]\nappearanceTheme = \"light\"\n");
+            Check("Codex theme: explicit file setting", CodexThemeSource.Read(config), CodexThemeKind.Light);
+            File.WriteAllText(config, "[desktop]\n");
+            Check("Codex theme: no override", CodexThemeSource.Read(config), CodexThemeKind.Unknown);
+        }
+        finally { File.Delete(config); }
+
+        Check("editor class", ComposerDockTracker.IsComposerEditorClass("ProseMirror"), true);
+        Check("focused editor", ComposerDockTracker.IsComposerEditorClass("ProseMirror ProseMirror-focused"), true);
+        Check("additional editor class", ComposerDockTracker.IsComposerEditorClass("other ProseMirror"), true);
+        Check("non-editor class", ComposerDockTracker.IsComposerEditorClass("ProseMirror-focused"), false);
+
+        const string one = """{"id":"00000000-0000-0000-0000-000000000001","thread_name":"测速"}""";
+        const string two = """{"id":"00000000-0000-0000-0000-000000000002","thread_name":"测速"}""";
+        using var duplicate = new StringReader(one + "\n" + two);
+        Check("ambiguous titles are not trusted", SidebarThreadLocator.FindUniqueThread(duplicate, "测速") is null, true);
+        using var renamed = new StringReader(one + "\n" + two + "\n" + one.Replace("测速", "其他") + "\n{");
+        Check("latest name per thread wins, incomplete tail tolerated",
+            SidebarThreadLocator.FindUniqueThread(renamed, "测速") ?? "", "00000000-0000-0000-0000-000000000002");
     }
 
     /// <summary>Folds the whole position suite into the default gate instead of duplicating it.</summary>
@@ -247,6 +280,25 @@ internal static class SelfTest
             ReferenceRect = new IntRect(995, 1292, 1105, 147),
             RowRect = default
         };
+
+        Check("a changing context percentage does not move the strip",
+            ComposerDockTracker.SameGeometry(context, context with { ElementName = "上下文用量：55%" }), true);
+        Check("a switch to model-only docking changes geometry",
+            ComposerDockTracker.SameGeometry(context, modelOnly), false);
+        Check("an independent left-cluster change must be delivered",
+            ComposerDockTracker.SameGeometry(context, context with { LeftClusterRect = default }), false);
+        Check("a changed row centre matters even when the icon stays still",
+            ComposerDockTracker.SameGeometry(context, context with { RowRect = context.RowRect with { Y = 1410 } }), false);
+        Check("a new host never inherits old geometry",
+            ComposerDockTracker.SameGeometry(context, context with { WindowHandle = 2 }), false);
+        Check("idle foreground measurement is independent from the metrics timer",
+            ComposerDockTracker.SampleInterval(250, false, true) is >= 40 and <= 75, true);
+        Check("internal toolbar movement enters the short cadence",
+            ComposerDockTracker.SampleInterval(250, true, true), 16L);
+        Check("a host resize can shorten steady-state measurement",
+            ComposerDockTracker.SampleInterval(40, false, true), 40L);
+        Check("missing controls do not cause frame-rate tree walks",
+            ComposerDockTracker.SampleInterval(40, true, false) >= 200, true);
 
         var windowOnly = ComposerDockSnapshot.Empty with
         {
@@ -343,12 +395,31 @@ internal static class SelfTest
 
         // ---- the responsive ladder -------------------------------------------------
         var variants = OverlayPresentationBuilder.BuildCapsuleVariants(
-            "192", "2.4M", "95%", hasUsage: true);
-        Check("four verbosity levels", variants.Count, 4L);
-        Check("level 0 is the full strip", variants[0], "⚡ 192 tok/s · 2.4M tok · Cache 95%");
-        Check("level 1 drops the unit words", variants[1], "⚡ 192 t/s · 2.4M · 95%");
-        Check("level 2 drops the glyph as well", variants[2], "192 t/s · 2.4M · 95%");
-        Check("level 3 keeps the two unit-free quantities", variants[3], "2.4M · 95%");
+            "192", "2.4M", "95%", hasUsage: true, ttft: "1.23s");
+        Check("five verbosity levels", variants.Count, 5L);
+        Check("level 0 is the full strip", variants[0], "⚡ 192 tok/s · TTFT 1.23s · 2.4M tok · Cache 95%");
+        Check("level 1 abbreviates secondary metrics", variants[1], "⚡ 192 t/s · TTFT 1.23s · 2.4M · 95%");
+        Check("level 2 keeps speed and TTFT", variants[2], "192 tok/s · TTFT 1.23s");
+        Check("level 3 keeps both measurements", variants[3], "192/s · TTFT 1.23s");
+        Check("level 4 fits split panes", variants[4], "192/s 1.23s");
+        var narrow = modelOnly with
+        {
+            ReferenceRect = new IntRect(1129, 1880, 56, 56),
+            ComposerRect = new IntRect(769, 1756, 576, 196),
+            LeftClusterRect = new IntRect(769, 1880, 132, 56)
+        };
+        var reference = OverlayLayoutCalculator.ResolveReferenceLeft(narrow, host.WindowBounds, 192);
+        var left = OverlayLayoutCalculator.ResolveStripLeftLimit(narrow, host.WindowBounds, 192);
+        Check("collapsed model has no hidden context slot", reference, 1129L);
+        var budget = reference - 20 - left;
+        Check("split pane supplies 100 DIP", budget, 200L);
+        var fit = OverlayLayoutCalculator.FitStrip([280, 211, 141, 101, 95], budget, 192, 100);
+        Check("use shortest variant when full labels cannot fit", fit.Level, 4L);
+        Check("shrink within bounds and leave both controls clear",
+            fit.Scale is >= 80 and < 100 && OverlayLayoutCalculator.GetCapsuleSizeForText(95, 192, fit.Scale).Width <= budget, true);
+        Check("a genuinely tiny gap stays empty", OverlayLayoutCalculator.FitStrip([95], 110, 192, 100).Level, -1L);
+        Check("include both padding edges when picking a variant",
+            OverlayLayoutCalculator.FitStrip([94, 72], budget, 192, 100).Level, 1L);
         for (var index = 1; index < variants.Count; index++)
         {
             Check(
@@ -358,13 +429,23 @@ internal static class SelfTest
         }
 
         var waiting = OverlayPresentationBuilder.BuildCapsuleVariants("--", "--", "--", hasUsage: false);
-        Check("before any usage every number is --", waiting[0], "⚡ -- tok/s · -- tok · Cache --");
-        Check("the cache is never rendered as 0% when input is zero", waiting[3], "-- · --");
+        Check("before any usage every number is --", waiting[0], OverlayPresentationBuilder.WaitingCapsuleText);
+        Check("the cache is never rendered as 0% when input is zero", waiting[1], "⚡ -- t/s · TTFT -- · -- · --");
+        var active = new TokenSnapshot("example", "", 0, 0, 0, 0, 0, 0, 0, DateTime.UnixEpoch,
+            Streaming: true, TtftMs: 7576);
+        var live = OverlayPresentationBuilder.Create(active, DisplayField.Tps, DisplayField.Total,
+            DisplayField.Ttft);
+        Check("all live widths label prior TTFT", live.Variants.All(v => v.Contains("上轮") && v.Contains("7.58s")), true);
+        Check("expanded row labels prior TTFT", live.ExpandedRows.Single().Value, "上轮 7.58s");
+        Check("when missing, no stale label", OverlayPresentationBuilder.BuildCapsuleVariants(
+            active with { TtftMs = null })[2], "-- tok/s · TTFT --");
+        Check("a completed measurement needs no usage record", OverlayPresentationBuilder.BuildCapsuleVariants(
+            active with { Streaming = false })[2], "-- tok/s · TTFT 7.58s");
 
         // ---- the glyph split -------------------------------------------------------
-        var split = TokenStripForm.SplitLeadingIcon("⚡ 192 tok/s · 2.4M tok · Cache 95%");
+        var split = TokenStripForm.SplitLeadingIcon(variants[0]);
         Check("the lightning glyph is split off", split.Icon, "⚡");
-        Check("the rest of the line is left intact", split.Body, "192 tok/s · 2.4M tok · Cache 95%");
+        Check("the rest of the line is left intact", split.Body, "192 tok/s · TTFT 1.23s · 2.4M tok · Cache 95%");
         var noIcon = TokenStripForm.SplitLeadingIcon("2.4M · 95%");
         Check("a line without the glyph is untouched", noIcon.Icon.Length, 0L);
         Check("and keeps its text", noIcon.Body, "2.4M · 95%");
@@ -660,6 +741,15 @@ internal static class SelfTest
         Check("non-finite TPS is refused", MetricFormat.IsUsableTps(double.PositiveInfinity), false);
         Check("NaN TPS is refused", MetricFormat.IsUsableTps(double.NaN), false);
         Check("held TPS is marked with a tilde", MetricFormat.FormatTps(192.4, true), "~192");
+        Check("sub-100 rates retain tenths", MetricFormat.FormatTps(41.76, false), "41.8");
+        Check("fractional held value", MetricFormat.FormatTps(35, true), "~35.0");
+        Check("nonzero low speed stays distinct from zero", MetricFormat.FormatTps(0.03, false), "<0.1");
+        Check("absent TTFT", MetricFormat.FormatTtft(null), "--");
+        Check("negative TTFT", MetricFormat.FormatTtft(-1), "--");
+        Check("non-finite TTFT", MetricFormat.FormatTtft(double.NaN), "--");
+        Check("subsecond TTFT", MetricFormat.FormatTtft(999), "999ms");
+        Check("one second TTFT", MetricFormat.FormatTtft(1000), "1.00s");
+        Check("long TTFT", MetricFormat.FormatTtft(60123), "60.12s");
 
         // No fabrication: a turn with model output time but zero official output tokens yields "--".
         var noTokens = new RolloutStreamState();
@@ -700,9 +790,110 @@ internal static class SelfTest
         state.ObserveLine(TaskComplete("turn-1"));
         Check("B) turn end retains the final TPS", state.Tps.DisplayTps, 300.0, 1e-9);
         Check("B) state is completed", state.Tps.StateDescription, "completed");
+        Check("official completion TTFT", MetricFormat.FormatTtft(state.Tps.TtftMs), "1.50s");
 
         state.ObserveLine(TaskStarted("turn-2"));
         Check("D) the next turn again shows -- until it produces output", state.Tps.DisplayTps is null, true);
+        Check("streaming retains the prior completion", state.Streaming && state.Tps.TtftMs == 1500, true);
+        state.ObserveLine("""{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2"}}""");
+        Check("missing TTFT clears prior measurement", state.Tps.TtftMs is null, true);
+        state.ObserveLine(TaskStarted("turn-3"));
+        state.ObserveLine(TaskComplete("turn-3"));
+        state.ObserveLine(TaskStarted("turn-4"));
+        state.ObserveLine("""{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-4"}}""");
+        Check("abort discards stale TTFT", !state.Streaming && state.Tps.TtftMs is null, true);
+        state.ObserveLine(TaskComplete("turn-5"));
+        state.Tps.ResetTurn();
+        Check("switching threads clears TTFT", state.Tps.TtftMs is null, true);
+    }
+
+    private static void RunDesktopSelection()
+    {
+        const string first = "11111111-0000-0000-0000-000000000001";
+        const string second = "22222222-0000-0000-0000-000000000002";
+        const string header = """{"type":"session_meta","payload":{"originator":"Codex Desktop"}}""";
+        var directory = Directory.CreateTempSubdirectory("statusbar-selection-");
+        var a = Path.Combine(directory.FullName, "rollout-" + first + ".jsonl");
+        var b = Path.Combine(directory.FullName, "rollout-" + second + ".jsonl");
+        var noIpc = new ActiveThreadRouteStatus(null, 0, false, 0, null);
+        var oldIpc = new ActiveThreadRouteStatus(first, 1, true, 1, null);
+        var cleared = new ActiveThreadRouteStatus(null, 0, true, 2, null);
+        static OverlayPresentation Show(TokenSnapshot value) => OverlayPresentationBuilder.Create(
+            value, DisplayField.Tps, DisplayField.Total, DisplayFieldRules.SupportedMask);
+
+        Check("composer without a transcript or selection is new",
+            SidebarThreadLocator.IsBlankComposer(true, false, false), true);
+        Check("no editor does not establish a new chat",
+            SidebarThreadLocator.IsBlankComposer(false, false, false), false);
+        Check("an existing transcript with hidden sidebar is unknown",
+            SidebarThreadLocator.IsBlankComposer(true, true, false), false);
+        Check("a selected but ambiguous chat is unknown",
+            SidebarThreadLocator.IsBlankComposer(true, false, true), false);
+        try
+        {
+            File.WriteAllLines(a, [header, TaskStarted("a"), ItemCompleted("a", "Reasoning", 0, 2000),
+                UsageRecordWithKey(1000, 800, 600, "a", "a1"), TaskComplete("a")]);
+            using var monitor = new TokenLogMonitor(directory.FullName, Path.Combine(directory.FullName, "none.sqlite"))
+                { IncludeDiagnostics = false };
+            var history = monitor.PollOverlay(oldIpc, new SidebarSelection(first));
+            Check("idle metrics keep the immutable snapshot", ReferenceEquals(history, monitor.PollMetrics()), true);
+            Check("diagnostic offsets never trigger repaint",
+                MetricsCadence.SameDisplay(history, history with { RolloutOffset = history.RolloutOffset + 5 }), true);
+            Check("TPS change triggers repaint", MetricsCadence.SameDisplay(history, history with { Tps = 15.0 }), false);
+            Check("history was actually loaded", history.TotalTokens == 1600 && history.TtftMs == 1500 && history.Tps > 0, true);
+            var blank = monitor.PollOverlay(oldIpc, SidebarSelection.NewChat);
+            Check("no log fast path on blank page", monitor.PollMetrics() is null, true);
+            var blankView = Show(blank);
+            Check("empty chat overrides late IPC identity", blankView.CapsuleText, "⚡ -- tok/s · TTFT -- · 0 tok · Cache --");
+            Check("no previous ID, path, measurement or cache", !blank.HasThread && blank.LogPath.Length == 0 &&
+                blank.Tps is null && blank.TtftMs is null && blank.CacheHitPercent is null &&
+                blank.TotalTokens == 0 && monitor.ActiveThreadId is null && monitor.PreferredThreadId is null, true);
+            Check("empty details show only zero total", !blankView.Primary.HasValue && blankView.Secondary.Value == "0" &&
+                blankView.ExpandedRows.All(row => !row.HasValue) && !blankView.ShowContextProgress, true);
+            var version = monitor.ActiveSessionVersion;
+            File.AppendAllText(a, TaskStarted("background") + Environment.NewLine);
+            File.WriteAllLines(b, [header, TaskStarted("b"), ItemCompleted("b", "AgentMessage", 0, 1000),
+                UsageRecordWithKey(80, 20, 30, "b", "b1")]);
+            var stillEmpty = monitor.PollOverlay(noIpc, SidebarSelection.NewChat);
+            Check("background file writes do not select a conversation",
+                stillEmpty.IsNewChat && !stillEmpty.HasUsage && monitor.ActiveSessionVersion == version, true);
+
+            var active = monitor.PollOverlay(noIpc, new SidebarSelection(second));
+            Check("first message supplies only the new chat's usage", active.TotalTokens, 110L);
+            Check("first response has no inherited TTFT", active.TtftMs is null && active.Streaming, true);
+            using var wake = new AutoResetEvent(false);
+            void Signal() => wake.Set();
+            monitor.ActiveLogChanged += Signal;
+            File.AppendAllText(b, TaskComplete("b") + Environment.NewLine);
+            Check("active log signals completion without the 350ms timer", wake.WaitOne(2500), true);
+            monitor.ActiveLogChanged -= Signal;
+            var completed = monitor.PollMetrics();
+            Check("first completion updates TTFT", completed?.TtftMs == 1500 && completed.Streaming == false, true);
+            Check("metrics path does not switch chats", monitor.ActiveThreadId, second);
+            Check("full route and fast metrics converge",
+                ReferenceEquals(completed, monitor.PollOverlay(noIpc, new SidebarSelection(second))), true);
+            monitor.PollOverlay(oldIpc, new SidebarSelection(first));
+            var unknown = monitor.PollOverlay(cleared, default(SidebarSelection));
+            var unknownView = Show(unknown);
+            Check("connected IPC with no thread clears the prior preference",
+                monitor.PreferredThreadId is null && !unknown.HasThread, true);
+            Check("unknown chat shows all placeholders", unknownView.CapsuleText, OverlayPresentationBuilder.WaitingCapsuleText);
+            Check("no stale digits at any width", unknownView.Variants.All(v => !v.Any(char.IsDigit)), true);
+            Check("unknown details have no measurements", !unknownView.Secondary.HasValue &&
+                unknownView.ExpandedRows.All(row => !row.HasValue), true);
+            Check("return to history restores the correct total",
+                monitor.PollOverlay(noIpc, new SidebarSelection(first)).TotalTokens, 1600L);
+            monitor.PinActiveSession = true;
+            Check("explicit lock is preserved", monitor.PollOverlay(noIpc, new SidebarSelection(second)).ThreadId, first);
+            monitor.PinActiveSession = false;
+            Check("unlock on empty page clears the lock's data", monitor.PollOverlay(noIpc, SidebarSelection.NewChat).IsNewChat, true);
+        }
+        finally
+        {
+            File.Delete(a);
+            File.Delete(b);
+            directory.Delete();
+        }
     }
 
     // ------------------------------------------------------------------ helpers

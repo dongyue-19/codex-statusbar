@@ -21,16 +21,12 @@ internal sealed record OverlayPresentation(
 {
     /// <summary>
     /// The collapsed strip's text at every supported verbosity, widest first. The last entry is the
-    /// narrowest form that still carries all three metrics; callers pick the first one that fits and
+    /// narrowest form that still carries speed and TTFT. Callers pick the first one that fits and
     /// hide the strip when none does.
     /// </summary>
     public IReadOnlyList<string> Variants => CapsuleVariants ?? (CapsuleText is null ? [] : [CapsuleText]);
 
-    /// <summary>The separator between the three metrics. A middle dot with single spaces: the double
-    /// and triple spaces the strip used to carry read as a HUD, not as a native toolbar label.</summary>
-    private const string Separator = " · ";
-
-    /// <summary>The narrowest variant that is still worth showing: total and cache, no speed.</summary>
+    /// <summary>The shortest form keeps speed and first-token latency together.</summary>
     public string NarrowestVariant => Variants.Count > 0 ? Variants[^1] : string.Empty;
 }
 
@@ -38,12 +34,10 @@ internal static class OverlayPresentationBuilder
 {
     private const string NoValue = "—";
 
-    /// <summary>The separator between the three metrics. A middle dot with single spaces: the double
-    /// and triple spaces the strip used to carry read as a HUD, not as a native toolbar label.</summary>
     private const string Separator = " · ";
 
     /// <summary>The collapsed strip before any conversation is known.</summary>
-    public const string WaitingCapsuleText = "⚡ -- tok/s · -- tok · Cache --";
+    public const string WaitingCapsuleText = "⚡ -- tok/s · TTFT -- · -- tok · Cache --";
 
     /// <summary>
     /// The strip's verbosity ladder, widest first. Level 0 is what the user sees at normal widths —
@@ -54,23 +48,22 @@ internal static class OverlayPresentationBuilder
         string tps,
         string total,
         string cache,
-        bool hasUsage)
+        bool hasUsage,
+        string ttft = "--",
+        bool streaming = false)
     {
         var tokens = hasUsage ? total : "--";
         var cacheText = hasUsage ? cache : "--";
+        var previous = streaming && ttft != "--";
+        var latency = previous ? $"上轮 TTFT {ttft}" : $"TTFT {ttft}";
+        var shortLatency = previous ? $"上轮{ttft}" : latency;
         return
         [
-            // 0 — full
-            $"⚡ {tps} tok/s{Separator}{tokens} tok{Separator}Cache {cacheText}",
-
-            // 1 — drop the unit suffix from the token count and the "Cache" word
-            $"⚡ {tps} t/s{Separator}{tokens}{Separator}{cacheText}",
-
-            // 2 — drop the lightning glyph too
-            $"{tps} t/s{Separator}{tokens}{Separator}{cacheText}",
-
-            // 3 — the two quantities that need no unit: total tokens and cache ratio
-            $"{tokens}{Separator}{cacheText}"
+            $"⚡ {tps} tok/s{Separator}{latency}{Separator}{tokens} tok{Separator}Cache {cacheText}",
+            $"⚡ {tps} t/s{Separator}{latency}{Separator}{tokens}{Separator}{cacheText}",
+            $"{tps} tok/s{Separator}{latency}",
+            $"{tps}/s{Separator}{shortLatency}",
+            previous ? $"{tps}/s 上轮{ttft}" : $"{tps}/s {ttft}"
         ];
     }
 
@@ -101,6 +94,7 @@ internal static class OverlayPresentationBuilder
         ArgumentNullException.ThrowIfNull(snapshot);
         ValidateHighlightedFields(primaryField, secondaryField);
         var contextPercent = Math.Clamp(snapshot.ContextPercent, 0, 100);
+        var variants = BuildCapsuleVariants(snapshot);
         return new OverlayPresentation(
             CreateMetric(snapshot, primaryField, contextPercent),
             CreateMetric(snapshot, secondaryField, contextPercent),
@@ -110,10 +104,10 @@ internal static class OverlayPresentationBuilder
                 secondaryField,
                 field => CreateMetric(snapshot, field, contextPercent)),
             contextPercent,
-            (visibleFields & DisplayField.ContextPercent) != 0,
+            snapshot.HasThread && (visibleFields & DisplayField.ContextPercent) != 0,
             null,
-            BuildCapsuleVariants(snapshot)[0],
-            BuildCapsuleVariants(snapshot));
+            variants[0],
+            variants);
     }
 
     public static string FormatTokenCount(long value) => value switch
@@ -159,13 +153,14 @@ internal static class OverlayPresentationBuilder
             DisplayField.Reasoning => "推理输出",
             DisplayField.Thread => "会话 ID",
             DisplayField.Tps => "输出速度 TPS",
+            DisplayField.Ttft => "首字延迟 TTFT",
             _ => throw new ArgumentOutOfRangeException(nameof(field), field, "不支持的展示字段。")
         };
     }
 
     /// <summary>
     /// The collapsed strip at every verbosity, widest first, as one line each:
-    /// <c>⚡ 243 tok/s · 5.7M tok · Cache 98%</c>.
+    /// <c>⚡ 243 tok/s · TTFT 1.23s · 5.7M tok · Cache 98%</c>.
     ///
     /// Total is rendered as <c>input + output</c> — the strict definition — not as the carrier's
     /// own <c>total_tokens</c> field, so what is displayed is literally the documented formula.
@@ -175,11 +170,15 @@ internal static class OverlayPresentationBuilder
     public static IReadOnlyList<string> BuildCapsuleVariants(TokenSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+        if (!snapshot.HasThread)
+            return BuildCapsuleVariants("--", "0", "--", hasUsage: snapshot.IsNewChat);
         return BuildCapsuleVariants(
             MetricFormat.FormatTps(snapshot.Tps, snapshot.TpsHeld),
             MetricFormat.CompactTokens(snapshot.InputTokens + snapshot.OutputTokens),
             MetricFormat.FormatCachePercentCompact(snapshot.InputTokens, snapshot.CachedInputTokens),
-            snapshot.HasUsage);
+            snapshot.HasUsage,
+            MetricFormat.FormatTtft(snapshot.TtftMs),
+            snapshot.Streaming);
     }
 
     /// <summary>The widest variant — what the strip shows whenever there is room for it.</summary>
@@ -219,21 +218,38 @@ internal static class OverlayPresentationBuilder
         double contextPercent)
     {
         var labels = GetLabels(field);
+        if (!snapshot.HasThread)
+            return snapshot.IsNewChat && field == DisplayField.Total
+                ? new OverlayMetric(field, labels.Compact, labels.Expanded, "0", true)
+                : CreateWaitingMetric(field);
         var value = field switch
         {
             DisplayField.Total => FormatTokenCount(snapshot.TotalTokens),
             DisplayField.Input => FormatTokenCount(snapshot.InputTokens),
             DisplayField.Output => FormatTokenCount(snapshot.OutputTokens),
             DisplayField.CacheHit => FormatTokenCount(snapshot.CachedInputTokens),
-            DisplayField.CacheHitRate => $"{snapshot.CacheHitPercent:0}%",
+            DisplayField.CacheHitRate => MetricFormat.FormatCachePercentCompact(snapshot.InputTokens, snapshot.CachedInputTokens),
             DisplayField.CacheMiss => FormatTokenCount(snapshot.UncachedInputTokens),
             DisplayField.Context => $"{FormatTokenCount(snapshot.ContextUsedTokens)} / {FormatTokenCount(snapshot.ContextWindowTokens)}",
             DisplayField.ContextPercent => $"{contextPercent:0}%",
             DisplayField.Reasoning => FormatTokenCount(snapshot.ReasoningOutputTokens),
             DisplayField.Thread => ShortThreadId(snapshot.ThreadId),
             DisplayField.Tps => FormatTpsValue(snapshot),
+            DisplayField.Ttft => MetricFormat.FormatTtft(snapshot.TtftMs),
             _ => throw new ArgumentOutOfRangeException(nameof(field), field, "不支持的展示字段。")
         };
+        if (field == DisplayField.Ttft)
+        {
+            var previous = snapshot.Streaming && value != "--";
+            return new OverlayMetric(field, labels.Compact, labels.Expanded,
+                previous ? "上轮 " + value : value, value != "--");
+        }
+        if (field == DisplayField.Tps)
+        {
+            var caption = snapshot.Streaming && snapshot.PairedGenerationMs > 0
+                ? "近期速度" : "本轮均速";
+            return new OverlayMetric(field, labels.Compact, caption, value, snapshot.Tps is not null);
+        }
         var hasValue = field != DisplayField.Thread || !string.IsNullOrWhiteSpace(snapshot.ThreadId);
         return new OverlayMetric(field, labels.Compact, labels.Expanded, value, hasValue);
     }
@@ -253,6 +269,7 @@ internal static class OverlayPresentationBuilder
             DisplayField.Reasoning => ("推理", "推理输出"),
             DisplayField.Thread => ("会话", "会话"),
             DisplayField.Tps => ("⚡", "输出速度"),
+            DisplayField.Ttft => ("TTFT", "首字延迟 TTFT"),
             _ => throw new ArgumentOutOfRangeException(nameof(field), field, "不支持的展示字段。")
         };
     }

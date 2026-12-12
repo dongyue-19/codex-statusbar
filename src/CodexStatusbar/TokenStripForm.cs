@@ -136,16 +136,18 @@ internal sealed class TokenStripForm : Form
     private int _capsuleVariantIndex;
 
     /// <summary>
-    /// Bumped whenever something that affects the drawn pixels changes. It is the cache key for the
-    /// variant measurement and the gate for <see cref="OnPaint"/>: a repaint that is not the result of
-    /// a content change has nothing to do, which is what makes a 60 Hz position update free.
+    /// Bumped whenever the surface pixels change. Text measurement has its own lifetime:
+    /// a layout, palette or selected variant change cannot alter the measured strings.
     /// </summary>
     private int _presentationVersion;
 
     private int _blittedPresentationVersion = -1;
     private double[]? _measuredWidths;
     private uint _measuredWidthsDpi;
-    private int _measuredWidthsVersion = -1;
+    private int _surfaceUpdateDepth;
+
+    internal int WidthMeasurementCount { get; private set; }
+    internal int SurfaceBlitCount { get; private set; }
 
     /// <summary>
     /// The UI font family. Not a guess: Codex's own CSS declares
@@ -255,8 +257,7 @@ internal sealed class TokenStripForm : Form
     /// <para>The measurement is deliberately unscaled: <see cref="OverlayLayoutCalculator.GetCapsuleSizeForText"/>
     /// applies the user's scale itself, and a width that already carried it would be scaled twice.</para>
     ///
-    /// <paramref name="dpiOverride"/> exists so a probe can measure before any layout has been applied;
-    /// the running application leaves it null and the current layout's DPI is used.
+    /// <paramref name="dpiOverride"/> lets the caller measure for a new monitor before applying a layout.
     /// </summary>
     internal double[] MeasureCapsuleWidthsDip(uint? dpiOverride = null)
     {
@@ -268,14 +269,8 @@ internal sealed class TokenStripForm : Form
 
         var dpi = dpiOverride is { } explicitDpi && explicitDpi != 0 ? explicitDpi : EffectiveDpi;
 
-        // The measurement is a bitmap, a Graphics, two fonts and one DrawString per variant — far too
-        // much to repeat on every frame of a drag, and the answer cannot change unless the text or the
-        // DPI does. A probe passing an explicit DPI deliberately bypasses the cache: it is measuring a
-        // DPI this window is not currently laid out at.
-        if (dpiOverride is null
-            && _measuredWidths is { } cached
-            && _measuredWidthsDpi == dpi
-            && _measuredWidthsVersion == _presentationVersion)
+        // SetPresentation invalidates these widths only when the strings themselves change.
+        if (_measuredWidths is { } cached && _measuredWidthsDpi == dpi)
         {
             return cached;
         }
@@ -296,13 +291,9 @@ internal sealed class TokenStripForm : Form
             widths[index] = deviceWidth * 96d / dpi;
         }
 
-        if (dpiOverride is null)
-        {
-            _measuredWidths = widths;
-            _measuredWidthsDpi = dpi;
-            _measuredWidthsVersion = _presentationVersion;
-        }
-
+        WidthMeasurementCount++;
+        _measuredWidths = widths;
+        _measuredWidthsDpi = dpi;
         return widths;
     }
 
@@ -440,7 +431,31 @@ internal sealed class TokenStripForm : Form
     public void SetPresentation(OverlayPresentation presentation)
     {
         ArgumentNullException.ThrowIfNull(presentation);
+        if (ReferenceEquals(_presentation, presentation)) return;
+
+        var previous = _presentation;
+        var previousText = CurrentCapsuleVariantText;
         _presentation = presentation;
+        if (!previous.Variants.SequenceEqual(presentation.Variants, StringComparer.Ordinal))
+        {
+            _measuredWidths = null;
+        }
+
+        // Keep hidden values current even when the pixels in the selected variant are unchanged.
+        // Opening the detail panel or switching variants will paint those values at that point.
+        if (previous.StatusText == presentation.StatusText && previousText == CurrentCapsuleVariantText)
+        {
+            if (CurrentLayout is { PanelBounds.IsEmpty: true }
+                && (IsEditMode || !string.IsNullOrWhiteSpace(previousText)
+                    || !string.IsNullOrWhiteSpace(presentation.StatusText)))
+                return;
+
+            if (previous.Primary == presentation.Primary && previous.Secondary == presentation.Secondary
+                && previous.ShowContextProgress == presentation.ShowContextProgress
+                && previous.ContextPercent == presentation.ContextPercent
+                && previous.ExpandedRows.SequenceEqual(presentation.ExpandedRows))
+                return;
+        }
         InvalidateSurface();
     }
 
@@ -460,6 +475,10 @@ internal sealed class TokenStripForm : Form
     public void ApplyLayout(OverlayLayoutResult layout)
     {
         ArgumentNullException.ThrowIfNull(layout);
+        if (CurrentLayout == layout && Bounds == layout.WindowBounds.ToRectangle()) return;
+        if (ApplyLayoutPositionOnly(layout)) return;
+
+        var previous = CurrentLayout;
         CurrentLayout = layout;
         SetBounds(
             layout.WindowBounds.X,
@@ -467,7 +486,9 @@ internal sealed class TokenStripForm : Form
             layout.WindowBounds.Width,
             layout.WindowBounds.Height,
             BoundsSpecified.All);
-        ApplyInputRegion(layout);
+        if (previous is null || previous.CapsuleBounds != layout.CapsuleBounds
+            || previous.PanelBounds != layout.PanelBounds)
+            ApplyInputRegion(layout);
         InvalidateSurface();
     }
 
@@ -500,19 +521,25 @@ internal sealed class TokenStripForm : Form
             || layout.WindowBounds.Height != Height
             || CurrentLayout is not { } previous
             || previous.State != layout.State
+            || previous.Dpi != layout.Dpi
+            || previous.ScalePercent != layout.ScalePercent
+            || previous.CollapsedDisplay != layout.CollapsedDisplay
+            || previous.ExpansionDirection != layout.ExpansionDirection
+            || previous.ExpandedRowHeight != layout.ExpandedRowHeight
             || previous.CapsuleBounds != layout.CapsuleBounds
             || previous.PanelBounds != layout.PanelBounds)
         {
             return false;
         }
 
+        if (!MoveWindowTo(layout.WindowBounds)) return false;
         CurrentLayout = layout;
-        return MoveWindowTo(layout.WindowBounds);
+        return true;
     }
 
     /// <summary>
     /// Moves the window without touching its content, its Z-order, its activation state or its input
-    /// region. Returns false when no move was needed or the move could not be made.
+    /// region. An already-correct position counts as a successful move.
     /// </summary>
     internal bool MoveWindowTo(IntRect bounds)
     {
@@ -548,6 +575,42 @@ internal sealed class TokenStripForm : Form
     internal int SetWindowPosCallCount { get; private set; }
 
     /// <summary>
+    /// Batch a UI-thread frame. The final variant, bounds and palette are all known when the outer
+    /// scope ends, so an intermediate waiting label or the old width never gets its own bitmap.
+    /// </summary>
+    internal SurfaceUpdateScope DeferSurfaceUpdates() => new(this);
+
+    internal readonly ref struct SurfaceUpdateScope
+    {
+        private readonly TokenStripForm _owner;
+
+        internal SurfaceUpdateScope(TokenStripForm owner)
+        {
+            _owner = owner;
+            owner._surfaceUpdateDepth++;
+        }
+
+        public void Dispose()
+        {
+            if (--_owner._surfaceUpdateDepth == 0)
+                _owner.UpdateLayeredSurface();
+        }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        // A new HWND has no pixels even if the logical presentation survived RecreateHandle.
+        _blittedPresentationVersion = -1;
+        base.OnHandleCreated(e);
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        if (Visible) _blittedPresentationVersion = -1;
+        base.OnVisibleChanged(e);
+    }
+
+    /// <summary>
     /// Repaints the layered content directly instead of waiting for <c>WM_PAINT</c>.
     ///
     /// <para>This matters: a layered window's content only exists once <c>UpdateLayeredWindow</c> has
@@ -560,8 +623,9 @@ internal sealed class TokenStripForm : Form
         // Every content-changing setter (presentation, theme, transparency, shadow, variant, layout,
         // edit mode) funnels through here, so this is the exact set of events that make the drawn
         // pixels differ from the ones already in the surface.
+        var wasClean = _blittedPresentationVersion == _presentationVersion;
         _presentationVersion++;
-        Invalidate();
+        if (wasClean) Invalidate();
         UpdateLayeredSurface();
     }
 
@@ -659,7 +723,7 @@ internal sealed class TokenStripForm : Form
     internal void SimulatePaint(Graphics graphics, Size size) => RenderSurface(graphics, size);
 
     /// <summary>
-    /// Forces the layered surface to exist now instead of on the next paint message. Until the first
+    /// Ensures a pending surface is drawn, immediately or at the end of the current frame. Until the first
     /// <c>UpdateLayeredWindow</c> the window has no surface at all, which makes it invisible to
     /// hit-testing — so this is what lets a probe measure real click-through, and it also removes the
     /// brief window-exists-but-is-empty moment right after <c>Show()</c>.
@@ -953,7 +1017,8 @@ internal sealed class TokenStripForm : Form
     /// </summary>
     private void UpdateLayeredSurface()
     {
-        if (!IsHandleCreated || IsDisposed)
+        if (_surfaceUpdateDepth != 0 || _blittedPresentationVersion == _presentationVersion
+            || !IsHandleCreated || IsDisposed)
         {
             return;
         }
@@ -969,16 +1034,19 @@ internal sealed class TokenStripForm : Form
             : (uint)Math.Max(96, DeviceDpi);
 
         using var bitmap = RenderSurfaceBitmap(size, dpi);
-        BlitLayeredSurface(bitmap, size);
-        _blittedPresentationVersion = _presentationVersion;
+        if (BlitLayeredSurface(bitmap, size))
+        {
+            SurfaceBlitCount++;
+            _blittedPresentationVersion = _presentationVersion;
+        }
     }
 
-    private void BlitLayeredSurface(Bitmap bitmap, Size size)
+    private bool BlitLayeredSurface(Bitmap bitmap, Size size)
     {
         var screenDc = GetDC(IntPtr.Zero);
         if (screenDc == IntPtr.Zero)
         {
-            return;
+            return false;
         }
 
         var memoryDc = CreateCompatibleDC(screenDc);
@@ -996,7 +1064,7 @@ internal sealed class TokenStripForm : Form
                 SourceConstantAlpha = 255,
                 AlphaFormat = AcSrcAlpha
             };
-            _ = UpdateLayeredWindow(
+            return UpdateLayeredWindow(
                 Handle,
                 screenDc,
                 ref destination,
@@ -1039,21 +1107,9 @@ internal sealed class TokenStripForm : Form
             (float)metrics.CompactValueFontPoints,
             FontStyle.Regular,
             GraphicsUnit.Point);
-        using var panelHeaderFont = new Font(
-            "Segoe UI Semibold",
-            (float)metrics.PanelHeaderFontPoints,
-            FontStyle.Regular,
-            GraphicsUnit.Point);
-        using var highlightedValueFont = new Font(
-            "Segoe UI Semibold",
-            (float)metrics.HighlightedValueFontPoints,
-            FontStyle.Regular,
-            GraphicsUnit.Point);
         using var stripFont = CreateStripFont((float)metrics.CapsuleTextFontPoints);
         using var backgroundBrush = new SolidBrush(_palette.Background);
-        using var borderPen = new Pen(_palette.Border, metrics.StrokeWidth);
         using var dividerPen = new Pen(_palette.Divider, metrics.StrokeWidth);
-        using var progressTrackBrush = new SolidBrush(_palette.ProgressTrack);
 
         DrawCapsule(
             graphics,
@@ -1066,6 +1122,18 @@ internal sealed class TokenStripForm : Form
             decorations);
         if (!CurrentLayout.PanelBounds.IsEmpty)
         {
+            using var panelHeaderFont = new Font(
+                "Segoe UI Semibold",
+                (float)metrics.PanelHeaderFontPoints,
+                FontStyle.Regular,
+                GraphicsUnit.Point);
+            using var highlightedValueFont = new Font(
+                "Segoe UI Semibold",
+                (float)metrics.HighlightedValueFontPoints,
+                FontStyle.Regular,
+                GraphicsUnit.Point);
+            using var borderPen = new Pen(_palette.Border, metrics.StrokeWidth);
+            using var progressTrackBrush = new SolidBrush(_palette.ProgressTrack);
             DrawPanel(
                 graphics,
                 labelFont,
@@ -1149,8 +1217,8 @@ internal sealed class TokenStripForm : Form
         }
 
         // The collapsed strip is one pre-composed line:
-        //     ⚡ 243 tok/s · 5.7M tok · Cache 98%
-        // All three primary metrics are visible without any click. It is drawn as a single string at
+        //     ⚡ 243 tok/s · TTFT 1.23s · 5.7M tok · Cache 98%
+        // At full width all four metrics are visible. It is drawn as a single string at
         // the composer's own type size (Segoe UI Regular, 13 DIP) so it reads as a native toolbar
         // label rather than as a HUD.
         //
