@@ -73,9 +73,7 @@ internal sealed record OverlayLayoutResult(
 
 internal static class OverlayLayoutCalculator
 {
-    // The collapsed strip carries three metrics on one line
-    // (⚡ 243 tok/s   ·   5.7M tok   ·   Cache 98%), so it needs more room than the two-field
-    // layouts this was forked from. OverlayPresentation.WaitingCapsuleText is the widest case.
+    // Fallback widths for manual layout. The docked strip measures each actual variant.
     private const int CollapsedWidthDip = 330;
     private const int TitleBarCollapsedWidthDip = 330;
     private const int PrimaryOnlyWidthDip = 116;
@@ -152,6 +150,24 @@ internal static class OverlayLayoutCalculator
             ScaleOverlayDip(textWidthDip + (2 * CapsulePaddingXDip), dpi, scalePercent),
             ScaleOverlayDip(CapsuleHeightDip, dpi, scalePercent));
 
+    // Use the complete rendered width, including padding. Only the smallest variant may
+    // temporarily shrink in a split pane, never changing the user's saved scale.
+    internal static (int Level, int Scale) FitStrip(double[] widths, int budgetPx, uint dpi, int scale)
+    {
+        for (var index = 0; index < widths.Length; index++)
+        {
+            if (GetCapsuleSizeForText(widths[index], dpi, scale).Width <= budgetPx)
+                return (index, scale);
+        }
+        if (widths.Length > 0 && budgetPx > 0)
+        {
+            for (var compact = Math.Min(100, scale - 1); compact >= 80; compact--)
+                if (GetCapsuleSizeForText(widths[^1], dpi, compact).Width <= budgetPx)
+                    return (widths.Length - 1, compact);
+        }
+        return (-1, scale);
+    }
+
     /// <summary>The width the docked reference reserves for the Context indicator when only the model selector
     /// can be located, in physical pixels.</summary>
     public static int GetContextReservedPixels(uint dpi) =>
@@ -186,6 +202,11 @@ internal static class OverlayLayoutCalculator
         ArgumentNullException.ThrowIfNull(dock);
         return dock.Source switch
         {
+            // In split view Codex collapses the model button into an icon and removes
+            // the context indicator. There is no hidden icon to reserve a slot for.
+            ComposerReferenceSource.UiaModel when dock.ReferenceRect.Width <= ScaleSystemDip(36, dpi)
+                && !dock.ComposerRect.IsEmpty && dock.ComposerRect.Width <= ScaleSystemDip(360, dpi) =>
+                dock.ReferenceRect.Left,
             ComposerReferenceSource.UiaModel =>
                 dock.ReferenceRect.Left - GetContextReservedPixels(dpi),
             ComposerReferenceSource.UiaComposer =>

@@ -1,5 +1,11 @@
 # CodexStatusbar
 
+> **TTFT preview (1.0.0-rc3.ttft.4)** adds first-token latency to the strip and tracks layout changes inside the Codex window. Build this branch from source using the command below. The release links and screenshots describe the earlier rc3 build.
+>
+> While a turn is running, **上轮 TTFT** refers to the previous completed turn. Codex reports the new value at completion. During generation, the strip uses up to four seconds of timed text and reasoning. Once the turn finishes it shows the average across the timed output for that turn. Untimed tool arguments still contribute to total usage. A blank chat clears the previous reading. In the absence of a live route, a unique selected sidebar title can identify the chat through the local session index.
+>
+> See the [usage guide](docs/TTFT.md), [docking benchmark](tools/dock-bench/README.md) and [metrics benchmark](tools/metrics-bench/README.md) for details and limitations.
+
 <https://github.com/dongyue-19/codex-statusbar> · MIT licensed · **v1.0.0-rc3** (release candidate,
 feature-frozen)
 

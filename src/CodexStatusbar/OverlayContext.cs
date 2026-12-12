@@ -27,6 +27,7 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     private readonly OverlayThemeBinding _themeBinding;
     private readonly NotifyIcon _trayIcon;
     private readonly System.Windows.Forms.Timer _timer;
+    private readonly System.Windows.Forms.Timer _metricsTimer = new();
     private readonly System.Windows.Forms.Timer _outsideClickTimer;
     private readonly ToolStripMenuItem _sessionMenuItem;
     private readonly ToolStripMenuItem _visibilityMenuItem;
@@ -58,6 +59,8 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     private readonly CodexThemeSource _codexTheme = new();
     private readonly ComposerDockTracker _dockTracker;
     private ComposerDockSnapshot _lastDock = ComposerDockSnapshot.Empty;
+    private IntPtr _dockWindow;
+    private int _dockFramePending;
 
     // ---------------------------------------------------------------- position fast path
     //
@@ -79,12 +82,6 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     private ComposerDockSnapshot _dockSnapshot = ComposerDockSnapshot.Empty;
     private IntRect _dockSnapshotHost;
 
-    /// <summary>The host rectangle the *siblings* (row, composer, left cluster) were measured against,
-    /// i.e. the anchor of the last full discovery pass. The reference rectangle has its own, newer one.</summary>
-    private IntRect _siblingAnchorHost;
-
-    private long _observedWalkCount = -1;
-    private DateTime _lastDockRevisionChangeUtc = DateTime.MinValue;
     private long _lastReportedFastReads;
     private long _lastReportedWalks;
     private int _lastReportedSetWindowPos;
@@ -97,7 +94,6 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     private long _lastReportedNotes = -1;
     private bool _positionDiagnostics;
     private ToolStripMenuItem _positionDiagnosticsMenuItem = null!;
-    private IntRect _lastDockReferenceRect;
     private int _responsiveLevel;
     private OverlayThemePalette _autoThemePalette = OverlayThemePalette.For(OverlayThemeKind.Dark);
     private OverlayThemeKind _effectiveTheme = OverlayThemeKind.Dark;
@@ -108,10 +104,14 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     private bool _saveFailureNotified;
     private TokenSnapshot? _lastSnapshot;
     private bool _manuallyHidden;
-    private int _pollInFlight;
+    private bool _pollInFlight;
+    private bool _routePending;
+    private bool _metricsPending;
+    private volatile bool _metricsActive;
+    private int _wakePosted;
+    private long _lastMetricsRead;
     private int _disposed;
-    private TokenSnapshot? _pendingSnapshot;
-    private long _pendingSessionVersion = -1;
+    private long _hostValidationDue;
     private string? _pendingThreadId;
     private long _observedSessionVersion = -1;
     private string? _observedThreadId;
@@ -155,21 +155,21 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         // Codex is open attaches immediately instead of waiting for a future process-start event.
         _watcher.DetectNow();
 
-        _dockTracker = new ComposerDockTracker(
-            () => _currentTarget?.HostWindow.Handle ?? IntPtr.Zero)
+        _dockTracker = new ComposerDockTracker(() => Volatile.Read(ref _dockWindow))
         {
             // Off until the lifecycle attaches. Voting the accessibility tree is only worthwhile once
             // there is a Codex conversation to dock to; while waiting this stays silent so an idle
             // machine does no UIA work at all.
             Enabled = false
         };
-        _dockTracker.Start();
         _presentation = OverlayPresentationBuilder.CreateWaiting(
             "正在寻找当前 Codex 会话…",
             _settings.CollapsedPrimaryField,
             _settings.CollapsedSecondaryField,
             _settings.VisibleFields);
         _ = _targetHighlight.Handle;
+        _dockTracker.GeometryChanged += QueueDockFrame;
+        _dockTracker.Start();
         _themeBinding = new OverlayThemeBinding(
             _targetHighlight,
             new WindowsOverlayThemeSource(),
@@ -395,6 +395,11 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
 
         _timer = new System.Windows.Forms.Timer { Interval = 350 };
         _timer.Tick += (_, _) => Tick();
+        _metricsTimer.Tick += (_, _) =>
+        {
+            _metricsTimer.Stop();
+            RequestBackgroundPoll(metricsOnly: true);
+        };
         _outsideClickTimer = new System.Windows.Forms.Timer { Interval = 40 };
         _outsideClickTimer.Tick += (_, _) => PollOutsidePointer();
 
@@ -737,10 +742,9 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         // old element, no old conversation, no old pipe state.
         _currentTarget = null;
         _lastDock = ComposerDockSnapshot.Empty;
-        _lastDockReferenceRect = default;
+        SetDockWindow(IntPtr.Zero);
         _lastSnapshot = null;
-        _pendingSnapshot = null;
-        _pendingSessionVersion = -1;
+        _hostValidationDue = 0;
         _observedSessionVersion = -1;
         _pendingThreadId = null;
         _observedThreadId = null;
@@ -762,7 +766,8 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
 
     private TokenLogMonitor CreateMonitor()
     {
-        var monitor = new TokenLogMonitor(_sessionRoot);
+        var monitor = new TokenLogMonitor(_sessionRoot) { IncludeDiagnostics = _debug.Enabled };
+        monitor.ActiveLogChanged += QueueMetricsWake;
         if (!string.IsNullOrWhiteSpace(_forcedThreadId))
         {
             monitor.PinActiveSession = true;
@@ -789,17 +794,20 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         EnsurePositionTimerState();
         _dockTracker.Enabled = false;
         _routeMonitor.Stop();
-        _monitor?.Dispose();
+        if (_monitor is not null)
+        {
+            _monitor.ActiveLogChanged -= QueueMetricsWake;
+            _monitor.Dispose();
+        }
         _monitor = null;
         CollapseAndHide();
         _currentTarget = null;
         _lastDock = ComposerDockSnapshot.Empty;
-        _lastDockReferenceRect = default;
+        SetDockWindow(IntPtr.Zero);
         _lastSnapshot = null;
-        _pendingSnapshot = null;
         _pendingThreadId = null;
         _observedThreadId = null;
-        _pendingSessionVersion = -1;
+        _hostValidationDue = 0;
         _observedSessionVersion = -1;
         _pendingRouteStatus = new ActiveThreadRouteStatus(null, 0, false, 0, null);
         _observedRouteVersion = -1;
@@ -865,6 +873,52 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         ApplyAccurateCadence();
         EnsurePositionTimerState();
         ReportPositionPerformance(nowUtc);
+    }
+
+    private void SetDockWindow(IntPtr handle)
+    {
+        if (Volatile.Read(ref _dockWindow) == handle) return;
+        Volatile.Write(ref _dockWindow, handle);
+        _observedDockRevision = -1;
+        _dockSnapshotHost = default;
+        _dockTracker.RequestResync();
+    }
+
+    // UI Automation runs on its own MTA thread. Only queue one UI message, irrespective
+    // of how many measurements arrive while the UI is busy. Never replay old positions.
+    private void QueueDockFrame()
+    {
+        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _dockWindow) == IntPtr.Zero ||
+            Interlocked.Exchange(ref _dockFramePending, 1) != 0) return;
+        try
+        {
+            _targetHighlight.BeginInvoke((Action)ApplyDockFrame);
+        }
+        catch (InvalidOperationException)
+        {
+            Interlocked.Exchange(ref _dockFramePending, 0);
+        }
+    }
+
+    private void ApplyDockFrame()
+    {
+        Interlocked.Exchange(ref _dockFramePending, 0);
+        if (Volatile.Read(ref _disposed) != 0 || _inTick || _manuallyHidden ||
+            !_lifecycle.SubsystemsRunning || !_dockTracker.Enabled || _manualAttachment.IsEditing ||
+            _settings.PositionMode != OverlayPositionMode.ComposerContextLeft ||
+            _observedDockRevision == _dockTracker.Revision ||
+            _currentTarget is not { } target ||
+            target.HostWindow.Handle != _dockWindow || !CodexWindowLocator.IsForegroundHost(_dockWindow))
+            return;
+        // Some Chromium layout events report an unchanged host. Only yield to the
+        // native drag path if that path actually has a new host rectangle to apply.
+        if (_positionScheduler.Mode == PositionUpdateMode.Burst &&
+            (!HostWindowSampler.TryReadWindowRect(_dockWindow, out var bounds) ||
+             bounds != target.HostWindow.WindowBounds)) return;
+
+        // The host window did not move. Apply the measured layout immediately without
+        // touching the session reader, tray, theme or the 350 ms lifecycle timer.
+        PlaceStrip(target, fastPath: _form.Visible);
     }
 
     /// <summary>
@@ -1137,7 +1191,7 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             Math.Max(0, walks - _lastReportedWalks),
             counters.OffscreenChanges,
             PositionFastPathRules.BurstIntervalFor(mode),
-            _dockTracker.AccurateRefreshIntervalMs,
+            _dockTracker.EffectiveIntervalMs,
             Age(_positionScheduler.LastHostActivityUtc, nowUtc),
             _dockTracker.MillisecondsSinceLastRead,
             _hostSampler.WindowBounds,
@@ -1301,6 +1355,7 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         _inTick = true;
         try
         {
+            using var frame = _form.DeferSurfaceUpdates();
             TickCore();
         }
         finally
@@ -1347,8 +1402,6 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             return;
         }
 
-        RequestBackgroundPoll();
-
         // Codex's appearance setting can be changed while the overlay runs; the source caches the
         // config read, so this polls cheaply about every ten seconds.
         if (++_themeRefreshTicks >= 30)
@@ -1366,41 +1419,6 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         if (_activeRouteThread.ObserveAndCollapse(_pendingRouteStatus, _interaction))
         {
             StopOutsideClickPolling();
-        }
-
-        var activeThreadChanged = !string.Equals(
-            _pendingThreadId,
-            _observedThreadId,
-            StringComparison.OrdinalIgnoreCase);
-        if (_pendingSessionVersion != _observedSessionVersion)
-        {
-            _observedSessionVersion = _pendingSessionVersion;
-            _observedThreadId = _pendingThreadId;
-            _lastSnapshot = null;
-            var shortPendingId = string.IsNullOrWhiteSpace(_pendingThreadId)
-                ? "等待识别"
-                : OverlayPresentationBuilder.ShortThreadId(_pendingThreadId);
-            _pinSessionMenuItem.Enabled = !string.IsNullOrWhiteSpace(_pendingThreadId);
-            _presentation = OverlayPresentationBuilder.CreateWaiting(
-                $"等待会话 {shortPendingId} 的 token 数据…",
-                _settings.CollapsedPrimaryField,
-                _settings.CollapsedSecondaryField,
-                _settings.VisibleFields);
-            _form.SetPresentation(_presentation);
-            UpdateSessionMenuText();
-        }
-
-        var snapshot = _pendingSnapshot;
-        if (snapshot is not null && snapshot != _lastSnapshot)
-        {
-            _lastSnapshot = snapshot;
-            _debug.Write(snapshot);
-            RefreshPresentation();
-            var shortId = OverlayPresentationBuilder.ShortThreadId(snapshot.ThreadId);
-            _pinSessionMenuItem.Enabled = true;
-            _trayIcon.Text = TrimTrayText(
-                $"Codex {shortId} · {OverlayPresentationBuilder.FormatTokenCount(snapshot.TotalTokens)} tokens");
-            UpdateSessionMenuText();
         }
 
         if (_manualAttachment.IsEditing)
@@ -1424,82 +1442,170 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             return;
         }
 
-        if (_manuallyHidden || !CodexWindowLocator.TryGetForegroundCodexTarget(out var target))
+        if (_manuallyHidden || !ResolveForegroundTarget(out var target))
         {
-            CollapseAndHide();
-            UpdateManualMenuState();
+            if (_metricsActive || _form.Visible || _dockWindow != IntPtr.Zero)
+            {
+                CollapseAndHide();
+                UpdateManualMenuState();
+            }
             return;
         }
 
-        if (activeThreadChanged)
+        var entering = !_metricsActive || _currentTarget?.HostWindow.Handle != target.HostWindow.Handle;
+        if (entering)
         {
-            _interaction.CollapseForHostChange();
-            StopOutsideClickPolling();
+            // The user may have changed chats while another app had focus.
+            _metricsActive = true;
+            _lastSnapshot = null;
+            _pinSessionMenuItem.Enabled = false;
+            RefreshPresentation();
         }
 
+        var geometryChanged = _currentTarget?.HostWindow != target.HostWindow;
         _currentTarget = target;
-        ApplyLayout(target);
-        UpdateManualMenuState();
+        RequestBackgroundPoll(metricsOnly: false);
+        if (entering || geometryChanged || !_form.Visible || _observedDockRevision != _dockTracker.Revision)
+        {
+            ApplyLayout(target);
+            UpdateManualMenuState();
+        }
     }
 
-    private void RequestBackgroundPoll()
+    private bool ResolveForegroundTarget(out CodexWindowTarget target)
     {
-        if (Volatile.Read(ref _disposed) != 0
-            || Interlocked.CompareExchange(ref _pollInFlight, 1, 0) != 0)
+        // Verify the current HWND, PID and geometry between full desktop enumerations.
+        if (_metricsActive && _currentTarget is { } current && Environment.TickCount64 < _hostValidationDue
+            && CodexWindowLocator.IsSameForegroundTarget(current))
         {
-            return;
+            target = current;
+            return true;
         }
-
-        // No rollout reader means no Codex is attached: there is nothing to scan and no state_5.sqlite
-        // query worth making. Release the guard so the next attached tick can poll.
-        var monitor = _monitor;
-        if (monitor is null || !_lifecycle.SubsystemsRunning)
-        {
-            Interlocked.Exchange(ref _pollInFlight, 0);
-            return;
-        }
-
-        var uiScheduler = TaskScheduler.FromCurrentSynchronizationContext();
-        _ = Task.Run(() =>
-            {
-                var routeStatus = _routeMonitor.GetStatus();
-                if (!monitor.PinActiveSession)
-                {
-                    if (!string.IsNullOrWhiteSpace(routeStatus.ThreadId))
-                    {
-                        monitor.PreferredThreadId = routeStatus.ThreadId;
-                    }
-                    else if (!routeStatus.IsConnected)
-                    {
-                        monitor.PreferredThreadId = null;
-                    }
-                }
-                var snapshot = monitor.Poll();
-                return (
-                    Snapshot: snapshot,
-                    Version: monitor.ActiveSessionVersion,
-                    ThreadId: monitor.ActiveThreadId,
-                    RouteStatus: routeStatus);
-            })
-            .ContinueWith(task =>
-            {
-                try
-                {
-                    if (Volatile.Read(ref _disposed) == 0 && task.Status == TaskStatus.RanToCompletion)
-                    {
-                        _pendingSnapshot = task.Result.Snapshot;
-                        _pendingSessionVersion = task.Result.Version;
-                        _pendingThreadId = task.Result.ThreadId;
-                        _pendingRouteStatus = task.Result.RouteStatus;
-                    }
-                }
-                finally
-                {
-                    Interlocked.Exchange(ref _pollInFlight, 0);
-                }
-            }, CancellationToken.None, TaskContinuationOptions.None, uiScheduler);
+        var found = CodexWindowLocator.TryGetForegroundCodexTarget(out target);
+        _hostValidationDue = found ? Environment.TickCount64 + 1800 : 0;
+        return found;
     }
 
+    private void QueueMetricsWake()
+    {
+        if (!_metricsActive || Volatile.Read(ref _disposed) != 0 ||
+            Interlocked.Exchange(ref _wakePosted, 1) != 0) return;
+        try
+        {
+            _targetHighlight.BeginInvoke((Action)OnMetricsWake);
+        }
+        catch (InvalidOperationException)
+        {
+            Interlocked.Exchange(ref _wakePosted, 0);
+        }
+    }
+
+    private void OnMetricsWake()
+    {
+        if (!_metricsActive || Volatile.Read(ref _disposed) != 0)
+        {
+            Interlocked.Exchange(ref _wakePosted, 0);
+            return;
+        }
+        _metricsPending = true;
+        ScheduleMetricsRead();
+    }
+
+    // One-shot fallback while a turn is live. Bursts of filesystem events share one
+    // read, and the first event after a quiet period can run without a timer tick.
+    private void ScheduleMetricsRead()
+    {
+        if (_pollInFlight || !_metricsActive || Volatile.Read(ref _disposed) != 0) return;
+        _metricsTimer.Stop();
+        var delay = MetricsCadence.Delay(_metricsPending, _lastSnapshot?.Streaming == true,
+            Environment.TickCount64 - _lastMetricsRead);
+        if (delay < 0) return;
+        if (delay == 0)
+        {
+            RequestBackgroundPoll(metricsOnly: true);
+            return;
+        }
+        _metricsTimer.Interval = delay;
+        _metricsTimer.Start();
+    }
+
+    // UI thread owns the scheduling flags. The worker owns the reader and the UIA
+    // sidebar cache. Even with many writes, only one reader task can be in flight.
+    private async void RequestBackgroundPoll(bool metricsOnly)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !_metricsActive ||
+            _monitor is not { } monitor || !_lifecycle.SubsystemsRunning ||
+            _currentTarget is not { } target || _manualAttachment.IsEditing) return;
+        var host = target.HostWindow.Handle;
+        if (!CodexWindowLocator.IsForegroundHost(host)) return;
+        if (_pollInFlight)
+        {
+            if (!metricsOnly) _routePending = true;
+            else _metricsPending = true;
+            return;
+        }
+
+        _pollInFlight = true;
+        _metricsTimer.Stop();
+        Interlocked.Exchange(ref _wakePosted, 0);
+        _metricsPending = false;
+        if (!metricsOnly) _routePending = false;
+        _lastMetricsRead = Environment.TickCount64;
+        var route = _routeMonitor.GetStatus();
+        var fast = metricsOnly && route.Version == _pendingRouteStatus.Version &&
+            _observedSessionVersion == monitor.ActiveSessionVersion && _lastSnapshot?.HasThread == true;
+        try
+        {
+            var snapshot = await Task.Run(() => fast ? monitor.PollMetrics() : monitor.PollOverlay(route, host));
+            if (!_metricsActive || snapshot is null || Volatile.Read(ref _disposed) != 0 ||
+                !ReferenceEquals(monitor, _monitor) || host != _currentTarget?.HostWindow.Handle ||
+                _manualAttachment.IsEditing || !CodexWindowLocator.IsForegroundHost(host)) return;
+
+            _pendingThreadId = monitor.ActiveThreadId;
+            _pendingRouteStatus = route;
+            if (ReferenceEquals(_lastSnapshot, snapshot)) return;
+
+            var changed = monitor.ActiveSessionVersion != _observedSessionVersion ||
+                !string.Equals(_observedThreadId, _pendingThreadId, StringComparison.OrdinalIgnoreCase);
+            _observedThreadId = _pendingThreadId;
+            _observedSessionVersion = monitor.ActiveSessionVersion;
+            var previous = _lastSnapshot;
+            _lastSnapshot = snapshot;
+            if (_debug.Enabled) _debug.Write(snapshot);
+            if (!changed && previous is not null && MetricsCadence.SameDisplay(previous, snapshot)) return;
+
+            using var frame = _form.DeferSurfaceUpdates();
+            if (changed)
+            {
+                _interaction.CollapseForHostChange();
+                StopOutsideClickPolling();
+                if (_dockTracker.Enabled) _dockTracker.RequestResync();
+            }
+            RefreshPresentation();
+            if (changed || previous is null || previous.TotalTokens != snapshot.TotalTokens)
+            {
+                var shortId = OverlayPresentationBuilder.ShortThreadId(snapshot.ThreadId);
+                _pinSessionMenuItem.Enabled = snapshot.HasThread;
+                _trayIcon.Text = snapshot.HasThread
+                    ? TrimTrayText($"Codex {shortId} · {OverlayPresentationBuilder.FormatTokenCount(snapshot.TotalTokens)} tokens")
+                    : snapshot.IsNewChat ? "Codex · 新会话 · 0 tokens" : "Codex · 等待识别会话";
+                UpdateSessionMenuText();
+            }
+            // The hot path updates only the strip, not window discovery and tray menus.
+            ApplyLayout(_currentTarget);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+            InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            if (_debug.Enabled) _debug.Event($"Metrics refresh: {ex.GetType().Name}");
+        }
+        finally
+        {
+            _pollInFlight = false;
+            if (_routePending && _metricsActive) RequestBackgroundPoll(metricsOnly: false);
+            else ScheduleMetricsRead();
+        }
+    }
     private void RefreshPresentation()
     {
         _presentation = _lastSnapshot is null
@@ -1543,18 +1649,29 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     /// </summary>
     private void PlaceStrip(CodexWindowTarget target, bool fastPath)
     {
+        using var frame = _form.DeferSurfaceUpdates();
+        var docked = _settings.PositionMode == OverlayPositionMode.ComposerContextLeft;
+        SetDockWindow(docked ? target.HostWindow.Handle : IntPtr.Zero);
         // Docked mode replaces the manual position model entirely: the placement comes from the live
         // UI Automation rectangle, never from a saved coordinate.
         var dock = ResolveDock(target);
+        if (docked && dock is null)
+        {
+            // On attach, wait for the first measurement rather than showing a guessed
+            // bottom-right position and immediately jumping to the real toolbar.
+            if (_form.Visible) _form.Hide();
+            return;
+        }
         _lastDock = dock ?? ComposerDockSnapshot.Empty;
         Size? dockedSize = null;
+        var frameScale = _settings.OverlayScalePercent;
         if (dock is not null)
         {
-            dockedSize = ResolveDockedCapsuleSize(target, dock);
+            dockedSize = ResolveDockedCapsuleSize(target, dock, out frameScale);
             if (dockedSize is null)
             {
                 // Nothing fits between the composer's own buttons and the Context indicator. Hiding is
-                // the honest outcome: a shortened strip is still three metrics, but text printed over
+                // the honest outcome: a shortened strip still shows speed and latency, but text printed over
                 // the permission chip is just damage.
                 _interaction.HideForSpace();
                 StopOutsideClickPolling();
@@ -1598,14 +1715,14 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         }
 
         var layout = OverlayLayoutCalculator.Calculate(
-            CreateLayoutRequest(target.HostWindow, manualTopLeft, dock, dockedSize));
+            CreateLayoutRequest(target.HostWindow, manualTopLeft, dock, dockedSize) with { ScalePercent = frameScale });
         if (_interaction.State == OverlayVisualState.Expanded
             && layout.State != OverlayVisualState.Expanded)
         {
             _interaction.CollapseForExpandedLayoutFailure();
             StopOutsideClickPolling();
             layout = OverlayLayoutCalculator.Calculate(
-                CreateLayoutRequest(target.HostWindow, manualTopLeft, dock, dockedSize));
+                CreateLayoutRequest(target.HostWindow, manualTopLeft, dock, dockedSize) with { ScalePercent = frameScale });
         }
 
         if (layout.State == OverlayVisualState.HiddenForSpace)
@@ -1767,115 +1884,36 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         dock,
         OverlaySettings.SanitizeContextGap(_settings.ContextGapDip));
 
-    /// <summary>
-    /// The dock reference for this frame, or null when the strip is not in the docked mode.
-    ///
-    /// <para>When UI Automation has nothing yet — and only then — the snapshot degrades to the
-    /// window-level rung, which is still bottom-right anchored with measured DIP offsets rather than
-    /// a fraction of the window.</para>
-    /// </summary>
+    /// <summary>Use one coherent toolbar snapshot. Fast samples update both edges of the
+    /// usable gap, so all rectangles can be re-anchored to the same host during a native drag.</summary>
     private ComposerDockSnapshot? ResolveDock(CodexWindowTarget target)
     {
-        if (_settings.PositionMode != OverlayPositionMode.ComposerContextLeft)
-        {
-            return null;
-        }
-
-        var handle = target.HostWindow.Handle.ToInt64();
-        var snapshot = ObserveDockSnapshot(handle, target.HostWindow.WindowBounds);
-        if (snapshot is null)
-        {
-            return ComposerDockSnapshot.Empty with
-            {
-                Source = ComposerReferenceSource.Window,
-                WindowHandle = handle
-            };
-        }
-
-        return ReAnchorToCurrentHost(snapshot, target.HostWindow.WindowBounds);
-    }
-
-    /// <summary>
-    /// The newest published dock snapshot, with each half paired to the host rectangle it was actually
-    /// measured against.
-    ///
-    /// <para>Pairing is the piece that makes the rest of this correct, and it has to happen twice
-    /// because a snapshot is not homogeneous. Every rectangle in it is an absolute screen coordinate, so
-    /// "Context indicator at x=1708" only means something as "57 px left of the host's right edge". But
-    /// the reference rectangle is re-read on every poll while the row, the composer card and the left
-    /// cluster are only re-read by a full walk — so they are measured at different moments and need
-    /// different anchors: a fast read re-anchors the reference at the current host rectangle, a walk
-    /// re-anchors the siblings.</para>
-    /// </summary>
-    private ComposerDockSnapshot? ObserveDockSnapshot(long handle, IntRect hostBounds)
-    {
-        var nowUtc = DateTime.UtcNow;
+        if (_settings.PositionMode != OverlayPositionMode.ComposerContextLeft) return null;
+        var host = target.HostWindow;
         var revision = _dockTracker.Revision;
         if (revision != _observedDockRevision)
         {
             _observedDockRevision = revision;
             _dockSnapshot = _dockTracker.Latest;
-            _dockSnapshotHost = hostBounds;
-            _lastDockRevisionChangeUtc = nowUtc;
+            _dockSnapshotHost = host.WindowBounds;
         }
 
-        var walks = _dockTracker.WalkCount;
-        if (walks != _observedWalkCount)
-        {
-            _observedWalkCount = walks;
-
-            // This revision came from a full discovery pass, so the siblings were measured now.
-            _siblingAnchorHost = hostBounds;
-        }
-
-        if (_dockSnapshot.Source == ComposerReferenceSource.None
-            || _dockSnapshot.WindowHandle != handle
-            || OverlayLayoutCalculator.IsUnusableRect(_dockSnapshot.ReferenceRect))
-        {
+        var snapshot = _dockSnapshot;
+        if (snapshot.Source == ComposerReferenceSource.None || snapshot.WindowHandle != host.Handle.ToInt64())
             return null;
-        }
-
-        return _dockSnapshot;
-    }
-
-    /// <summary>
-    /// Re-anchors a snapshot's rectangles from the host rectangles they were measured against to the
-    /// host rectangle now.
-    ///
-    /// <para>A pure move is answered exactly by this: the composer translates rigidly with its window,
-    /// and so does every rectangle measured inside it. That is why dragging Codex no longer needs to
-    /// wait for a UI Automation read at all — the wait was never necessary, it was an artefact of
-    /// treating measurements as absolute positions. A resize is a first-order prediction, corrected by
-    /// the accurate path and confirmed by the resync when the burst ends.</para>
-    /// </summary>
-    private ComposerDockSnapshot ReAnchorToCurrentHost(ComposerDockSnapshot snapshot, IntRect hostBounds)
-    {
-        var referenceAnchor = _dockSnapshotHost;
-        var siblingAnchor = _siblingAnchorHost.IsEmpty ? referenceAnchor : _siblingAnchorHost;
-        var shiftReference = !referenceAnchor.IsEmpty && referenceAnchor != hostBounds;
-        var shiftSiblings = !siblingAnchor.IsEmpty && siblingAnchor != hostBounds;
-        if (!shiftReference && !shiftSiblings)
-        {
-            return snapshot;
-        }
-
+        if (snapshot.Source == ComposerReferenceSource.Window) return snapshot;
+        if (OverlayLayoutCalculator.IsUnusableRect(snapshot.ReferenceRect)) return null;
+        if (_dockSnapshotHost.IsEmpty || _dockSnapshotHost == host.WindowBounds) return snapshot;
+        IntRect Reanchor(IntRect rect) => rect.IsEmpty ? rect :
+            PositionFastPathRules.ReAnchor(rect, _dockSnapshotHost, host.WindowBounds);
         return snapshot with
         {
-            ReferenceRect = shiftReference
-                ? PositionFastPathRules.ReAnchor(snapshot.ReferenceRect, referenceAnchor, hostBounds)
-                : snapshot.ReferenceRect,
-            RowRect = shiftSiblings
-                ? PositionFastPathRules.ReAnchor(snapshot.RowRect, siblingAnchor, hostBounds)
-                : snapshot.RowRect,
-            ComposerRect = shiftSiblings
-                ? PositionFastPathRules.ReAnchor(snapshot.ComposerRect, siblingAnchor, hostBounds)
-                : snapshot.ComposerRect,
-            LeftClusterRect = shiftSiblings
-                ? PositionFastPathRules.ReAnchor(snapshot.LeftClusterRect, siblingAnchor, hostBounds)
-                : snapshot.LeftClusterRect
+            ReferenceRect = Reanchor(snapshot.ReferenceRect),
+            RowRect = Reanchor(snapshot.RowRect),
+            ComposerRect = Reanchor(snapshot.ComposerRect),
+            LeftClusterRect = Reanchor(snapshot.LeftClusterRect)
         };
     }
-
     /// <summary>
     /// The strip's size for this frame, together with the verbosity level that fits.
     ///
@@ -1883,38 +1921,18 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     /// its own left-hand controls and the Context indicator, so the full strip is shown at every
     /// normal width and the abbreviations only appear when Codex is dragged genuinely narrow.</para>
     /// </summary>
-    private Size? ResolveDockedCapsuleSize(CodexWindowTarget target, ComposerDockSnapshot dock)
+    private Size? ResolveDockedCapsuleSize(CodexWindowTarget target, ComposerDockSnapshot dock, out int scale)
     {
         var dpi = target.HostWindow.Dpi;
-        var scale = ManualAttachmentRules.SanitizeScale(_settings.OverlayScalePercent);
-        var widths = _form.MeasureCapsuleWidthsDip();
-        var availableDip = AvailableStripWidthDip(target, dock);
+        var widths = _form.MeasureCapsuleWidthsDip(dpi);
+        var available = AvailableStripWidthPx(target, dock);
+        var fit = OverlayLayoutCalculator.FitStrip(widths, available, dpi,
+            ManualAttachmentRules.SanitizeScale(_settings.OverlayScalePercent));
+        var chosen = fit.Level;
+        scale = fit.Scale;
 
-        var chosen = -1;
-        for (var index = 0; index < widths.Length; index++)
-        {
-            if (widths[index] <= availableDip)
-            {
-                chosen = index;
-                break;
-            }
-        }
-
-        // The budget is assembled from several UI Automation rectangles, and Codex relayouts the whole
-        // composer when its sidebar collapses or expands. During that frame a child's rectangle can
-        // still be the pre-relayout one, which makes the cluster boundary look further left than it is
-        // and the budget look bigger — measured at the 1100 px breakpoint, where it briefly reported
-        // 243 DIP instead of the settled 127. Getting *shorter* on a stale frame is harmless; getting
-        // longer is what would print the full strip over the permission chip, so a level is only ever
-        // raised once the reference rectangle has stopped moving.
-        var referenceMoved = dock.ReferenceRect != _lastDockReferenceRect;
-        if (referenceMoved && chosen > _responsiveLevel)
-        {
-            chosen = _responsiveLevel;
-        }
-
-        _lastDockReferenceRect = dock.ReferenceRect;
-
+        // Anchor, card and left cluster now belong to the same measurement. There is
+        // no extra metrics tick between moving the strip and choosing its new width.
         _responsiveLevel = chosen < 0 ? widths.Length : chosen;
         _form.SetCapsuleVariant(chosen < 0 ? widths.Length - 1 : chosen);
         return chosen < 0
@@ -1922,17 +1940,17 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             : OverlayLayoutCalculator.GetCapsuleSizeForText(widths[chosen], dpi, scale);
     }
 
-    /// <summary>The width budget for the strip, in DIP: from the reference leftwards to the composer's own buttons.</summary>
-    private double AvailableStripWidthDip(CodexWindowTarget target, ComposerDockSnapshot dock)
+    /// <summary>Physical pixels from the reference leftwards to the composer's own buttons.</summary>
+    private int AvailableStripWidthPx(CodexWindowTarget target, ComposerDockSnapshot dock)
     {
         var dpi = target.HostWindow.Dpi;
         var visibleHost = OverlayLayoutCalculator.ResolveVisibleHost(target.HostWindow);
         var referenceLeft = OverlayLayoutCalculator.ResolveReferenceLeft(dock, visibleHost, dpi);
         var leftLimit = OverlayLayoutCalculator.ResolveStripLeftLimit(dock, visibleHost, dpi);
         var gap = ManualAttachmentRules.DipToPixels(
-            OverlaySettings.SanitizeContextGap(_settings.ContextGapDip),
+            Math.Max(ManualAttachmentRules.MinimumDockGapDip, OverlaySettings.SanitizeContextGap(_settings.ContextGapDip)),
             dpi);
-        return ManualAttachmentRules.PixelsToDip(referenceLeft - gap - leftLimit, dpi);
+        return referenceLeft - gap - leftLimit;
     }
 
     /// <summary>
@@ -2446,6 +2464,11 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
 
     private void CollapseAndHide()
     {
+        _metricsActive = false;
+        Interlocked.Exchange(ref _wakePosted, 0);
+        _metricsPending = _routePending = false;
+        _metricsTimer.Stop();
+        SetDockWindow(IntPtr.Zero);
         _interaction.CollapseForHostChange();
         StopOutsideClickPolling();
         _form.Hide();
@@ -2453,11 +2476,21 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
 
     private void UpdateSessionMenuText()
     {
+        if (_lastSnapshot is { HasThread: false } empty)
+        {
+            _sessionMenuItem.Text = empty.IsNewChat ? "会话：新会话" : "会话：等待识别";
+            return;
+        }
         var threadId = _lastSnapshot?.ThreadId ?? _pendingThreadId;
         var shortId = string.IsNullOrWhiteSpace(threadId)
             ? "等待识别"
             : OverlayPresentationBuilder.ShortThreadId(threadId);
-        _sessionMenuItem.Text = $"会话：{shortId}{RouteStatusSuffix(_pendingRouteStatus)}";
+        var suffix = _lastSnapshot?.Source switch
+        {
+            "sidebar" => " · 侧栏选中",
+            _ => RouteStatusSuffix(_pendingRouteStatus)
+        };
+        _sessionMenuItem.Text = $"会话：{shortId}{suffix}";
     }
 
     private void ApplyTheme(OverlayThemePalette palette)
@@ -2551,6 +2584,9 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             }
             _interaction.CollapseForHostChange();
             _timer.Stop();
+            _metricsActive = false;
+            _metricsTimer.Stop();
+            _metricsTimer.Dispose();
             _outsideClickTimer.Stop();
             _timer.Dispose();
             _outsideClickTimer.Dispose();
@@ -2564,7 +2600,11 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             _hotkey.Dispose();
             _watcher.Dispose();
             _routeMonitor.Dispose();
-            _monitor?.Dispose();
+            if (_monitor is not null)
+            {
+                _monitor.ActiveLogChanged -= QueueMetricsWake;
+                _monitor.Dispose();
+            }
             DisposeThemeAndForms();
         }
         base.Dispose(disposing);
@@ -2572,6 +2612,7 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
 
     private void DisposeThemeAndForms()
     {
+        _dockTracker.GeometryChanged -= QueueDockFrame;
         _dockTracker.Dispose();
         _themeBinding.Dispose();
         _targetHighlight.Dispose();

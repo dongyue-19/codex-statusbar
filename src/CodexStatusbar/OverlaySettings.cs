@@ -26,8 +26,8 @@ internal enum DisplayField
     Thread = 1 << 8,
     CacheHitRate = 1 << 9,
 
-    /// <summary>Model output speed. One of the three primary metrics of the collapsed strip.</summary>
-    Tps = 1 << 10
+    Tps = 1 << 10,
+    Ttft = 1 << 11
 }
 
 internal enum CollapsedSlot { Primary, Secondary }
@@ -66,20 +66,20 @@ internal static class DisplayFieldRules
         DisplayField.Total | DisplayField.Input | DisplayField.Output |
         DisplayField.CacheHit | DisplayField.CacheMiss | DisplayField.Context |
         DisplayField.ContextPercent | DisplayField.Reasoning | DisplayField.Thread |
-        DisplayField.CacheHitRate | DisplayField.Tps;
+        DisplayField.CacheHitRate | DisplayField.Tps | DisplayField.Ttft;
 
     /// <summary>
-    /// The three primary metrics, in the order the collapsed strip shows them:
-    /// <c>⚡ 243 tok/s   ·   5.7M tok   ·   Cache 98%</c>
+    /// The four metrics in the full-width strip.
     /// </summary>
     public static readonly DisplayField PrimaryStripMask =
-        DisplayField.Tps | DisplayField.Total | DisplayField.CacheHitRate;
+        DisplayField.Tps | DisplayField.Ttft | DisplayField.Total | DisplayField.CacheHitRate;
 
     public static readonly IReadOnlyList<DisplayField> Ordered = new[]
     {
         DisplayField.Total, DisplayField.Input, DisplayField.Output,
         DisplayField.CacheHit, DisplayField.CacheHitRate, DisplayField.CacheMiss, DisplayField.Context,
-        DisplayField.ContextPercent, DisplayField.Reasoning, DisplayField.Thread, DisplayField.Tps
+        DisplayField.ContextPercent, DisplayField.Reasoning, DisplayField.Thread, DisplayField.Tps,
+        DisplayField.Ttft
     };
 
     public static bool IsSingleSupported(DisplayField field)
@@ -120,6 +120,7 @@ internal sealed class OverlaySettings
 
     private const DisplayField DefaultVisibleFields =
         DisplayField.Tps
+        | DisplayField.Ttft
         | DisplayField.Total
         | DisplayField.Input
         | DisplayField.Output
@@ -228,7 +229,7 @@ internal sealed class OverlaySettings
             SettingsVersion = CurrentSettingsVersion,
             AnchorMode = AnchorMode.TitleBarTopRight,
             VisibleFields = DefaultVisibleFields,
-            // The collapsed strip carries TPS / total / cache. TPS is the primary slot so the
+            // The collapsed strip carries TPS / TTFT / total / cache. TPS is the primary slot so the
             // narrow (PrimaryOnly) fallback still shows the headline number.
             CollapsedPrimaryField = DisplayField.Tps,
             CollapsedSecondaryField = DisplayField.Total,

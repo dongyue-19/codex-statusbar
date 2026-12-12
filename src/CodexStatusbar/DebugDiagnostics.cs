@@ -434,8 +434,9 @@ internal sealed class DebugDiagnostics
             {
                 0 => "0 (full strip)",
                 1 => "1 (short units)",
-                2 => "2 (short units, no icon)",
-                3 => "3 (totals only)",
+                2 => "2 (speed and TTFT)",
+                3 => "3 (compact speed and TTFT)",
+                4 => "4 (split view)",
                 _ => "hidden"
             });
         if (report.VariantWidthsDip.Count > 0)
@@ -540,6 +541,8 @@ internal sealed class DebugDiagnostics
             "Merged model elapsed ms:",
             snapshot.MergedModelElapsedMs.ToString(CultureInfo.InvariantCulture));
         Append(builder, "Turn output tokens:", snapshot.TurnOutputTokens.ToString(CultureInfo.InvariantCulture));
+        Append(builder, "Timed tokens:", snapshot.PairedOutputTokens.ToString(CultureInfo.InvariantCulture));
+        Append(builder, "Timed output ms:", snapshot.PairedGenerationMs.ToString(CultureInfo.InvariantCulture));
         Append(
             builder,
             "Model intervals:",
