@@ -56,7 +56,7 @@ internal static class MetricFormat
     }
 
     /// <summary>TPS body: "--" when unknown, "~192" when the value is held while generation continues.</summary>
-    public static string FormatTps(double? tps, bool isHeld)
+    public static string FormatTps(double? tps, bool isHeld, bool estimated = false)
     {
         if (!IsUsableTps(tps))
         {
@@ -65,7 +65,7 @@ internal static class MetricFormat
 
         var rounded = Math.Round(tps!.Value, MidpointRounding.AwayFromZero)
             .ToString("0", CultureInfo.InvariantCulture);
-        return isHeld ? "~" + rounded : rounded;
+        return (isHeld ? "~" : estimated ? "≈" : string.Empty) + rounded;
     }
 
     public static string FormatTpsFloat(double? tps) =>
@@ -115,16 +115,13 @@ internal static class MetricFormat
 /// Definitions behind <see cref="TpsTracker"/>.
 ///
 /// A <b>model-output item</b> is an <c>item_completed</c> record whose <c>item.type</c> is
-/// <c>Reasoning</c> or <c>AgentMessage</c>: those are the only items the model itself emits.
+/// <c>Reasoning</c> or <c>AgentMessage</c>: request arguments have separate response-item timing.
 /// <c>CommandExecution</c>, <c>FileChange</c>, <c>McpToolCall</c>, <c>WebSearch</c>,
 /// <c>UserMessage</c> and <c>ImageView</c> are tool / IO / user time and must NEVER enter the TPS
 /// denominator — mixing them in is what makes naive implementations report single-digit tok/s.
 /// </summary>
 internal static class TpsRules
 {
-    /// <summary>EMA weight for the newest sample. ~1/0.35 = 2.9 samples of effective memory.</summary>
-    public const double SmoothingAlpha = 0.35;
-
     /// <summary>A single model-output item longer than this is suspect and contributes nothing.</summary>
     public const long MaximumItemDurationMs = 600_000;
 
@@ -192,8 +189,9 @@ internal sealed class TpsTracker
     private long _threadOutputAtTurnStart;
     private bool _hasThreadOutputBaseline;
 
-    // Smoothing.
-    private double? _ema;
+    // The cumulative ratio is sampled at usage boundaries, not on each UI event.
+    private long? _callBoundaryMs;
+    public bool HasEstimatedTiming { get; private set; }
     private long _lastFoldGenerationMs = -1;
     private long _lastFoldOutputTokens = -1;
 
@@ -201,12 +199,12 @@ internal sealed class TpsTracker
 
     public bool Streaming { get; private set; }
 
-    /// <summary>Union of this turn's Reasoning + AgentMessage windows, in milliseconds.</summary>
+    /// <summary>Union of this turn's reasoning, message and argument windows, in milliseconds.</summary>
     public long TurnGenerationMs => MergedModelElapsedMs;
 
     /// <summary>
     /// Model activity time of the current turn: the merged (unioned) length of every
-    /// Reasoning/AgentMessage window. Overlaps are counted once. Tool, IO and user time are
+    /// reasoning, message and tool-input window. Overlaps are counted once. Tool, IO and user time are
     /// not represented at all because those items are never recorded here.
     /// </summary>
     public long MergedModelElapsedMs
@@ -253,18 +251,15 @@ internal sealed class TpsTracker
         {
             if (Streaming)
             {
-                return SmoothedTps is null ? "waiting" : "generating";
+                return DisplayTps is null ? "waiting" : "generating";
             }
 
-            return SmoothedTps is null && LastTurnTps is null ? "idle" : "completed";
+            return DisplayTps is null && LastTurnTps is null ? "idle" : "completed";
         }
     }
 
-    /// <summary>The unsmoothed last measurement — exposed for the debug log and the self-test.</summary>
-    public double? RawLastSample { get; private set; }
-
-    /// <summary>The smoothed value currently displayed (null when no valid measurement exists).</summary>
-    public double? SmoothedTps { get; private set; }
+    /// <summary>The last ratio with matched output and timing. Never mix in a pending response.</summary>
+    public double? DisplayTps { get; private set; }
 
     /// <summary>Average TPS retained after the most recent turn finished.</summary>
     public double? LastTurnTps { get; private set; }
@@ -273,7 +268,7 @@ internal sealed class TpsTracker
 
     public long? LastTurnDurationMs { get; private set; }
 
-    /// <summary>How many official measurements have been folded into the EMA.</summary>
+    /// <summary>Number of distinct usage samples with timing in this turn.</summary>
     public int SampleCount { get; private set; }
 
     /// <summary>
@@ -326,11 +321,10 @@ internal sealed class TpsTracker
         _lastFoldOutputTokens = -1;
         _activityAfterMeasurement = false;
 
-        // The EMA is reseeded every turn. That keeps smoothing to well under three samples of
-        // history (alpha 0.35 alone is already ~2.9), so a fresh turn reports its own rate instead
-        // of lagging behind the previous one, while jitter inside a turn is still damped.
-        _ema = null;
-        SmoothedTps = null;
+        _callBoundaryMs = null;
+        HasEstimatedTiming = false;
+        SampleCount = 0;
+        DisplayTps = null;
         Streaming = true;
     }
 
@@ -365,6 +359,45 @@ internal sealed class TpsTracker
         {
             _lastItemEndMs = completedAtMs;
         }
+    }
+
+    // If create_time is missing, only use a same-turn boundary: a completed message,
+    // a preceding call in the same batch or the return of a tool. Never use the
+    // interval from issuing a request to receiving its result as model time.
+    public void NoteBoundary(long? milliseconds)
+    {
+        if (milliseconds is > 0 && milliseconds > (_callBoundaryMs ?? 0))
+        {
+            _callBoundaryMs = milliseconds;
+        }
+    }
+
+    public void ObserveToolArguments(long? createdMs, long? recordedMs)
+    {
+        if (!Streaming || !_turnItemsComplete)
+        {
+            return;
+        }
+
+        var end = recordedMs.GetValueOrDefault();
+        var start = createdMs.GetValueOrDefault();
+        if (start <= 0 || TpsRules.NormalizeItemDuration(start, end) == 0)
+        {
+            start = _callBoundaryMs.GetValueOrDefault();
+        }
+
+        if (start <= 0 || TpsRules.NormalizeItemDuration(start, end) == 0)
+        {
+            // The cumulative numerator will include this call. With no usable window,
+            // dividing it by the remaining text time would inflate every later sample.
+            _turnItemsComplete = false;
+            DisplayTps = null;
+            return;
+        }
+
+        HasEstimatedTiming = true;
+        ObserveModelOutputItem(start, end);
+        NoteBoundary(end);
     }
 
     private void AddInterval(long start, long end)
@@ -491,7 +524,7 @@ internal sealed class TpsTracker
     /// <summary>Per-response samples dropped because the same response was reported again.</summary>
     public int DuplicateResponseSamplesIgnored { get; private set; }
 
-    /// <summary>Folds a fresh measurement into the EMA when either side of the ratio advanced.</summary>
+    /// <summary>Sample at a usage boundary. Duplicate carriers must not consume pending time.</summary>
     public void RefreshMeasurement()
     {
         var elapsed = MergedModelElapsedMs;
@@ -506,7 +539,7 @@ internal sealed class TpsTracker
             return;
         }
 
-        if (elapsed == _lastFoldGenerationMs && output == _lastFoldOutputTokens)
+        if (output == _lastFoldOutputTokens)
         {
             return;
         }
@@ -519,13 +552,12 @@ internal sealed class TpsTracker
 
         _lastFoldGenerationMs = elapsed;
         _lastFoldOutputTokens = output;
+        // Never bridge from a completed response across an unknown tool wait.
+        // A subsequent result (or model item) supplies the next fallback start.
+        _callBoundaryMs = null;
         _activityAfterMeasurement = false;
-        RawLastSample = sample;
+        DisplayTps = sample;
         SampleCount++;
-        _ema = _ema is null
-            ? sample
-            : (TpsRules.SmoothingAlpha * sample) + ((1 - TpsRules.SmoothingAlpha) * _ema.Value);
-        SmoothedTps = MetricFormat.IsUsableTps(_ema) ? _ema : null;
     }
 
     /// <summary>Finalises a turn and retains its average as <see cref="LastTurnTps"/>.</summary>
@@ -543,14 +575,14 @@ internal sealed class TpsTracker
         }
 
         Streaming = false;
-        LastTurnTps = SmoothedTps;
+        LastTurnTps = DisplayTps;
     }
 
     /// <summary>Aborts a turn (turn_aborted) without inventing a final average.</summary>
     public void AbortTurn()
     {
         Streaming = false;
-        LastTurnTps = SmoothedTps;
+        LastTurnTps = DisplayTps;
     }
 
     /// <summary>
@@ -574,10 +606,10 @@ internal sealed class TpsTracker
         _lastFoldGenerationMs = -1;
         _lastFoldOutputTokens = -1;
         _activityAfterMeasurement = false;
-        _ema = null;
-        SmoothedTps = null;
+        _callBoundaryMs = null;
+        HasEstimatedTiming = false;
+        DisplayTps = null;
         LastTurnTps = null;
-        RawLastSample = null;
         SampleCount = 0;
         TtftMs = null;
         LastTurnDurationMs = null;
@@ -585,21 +617,12 @@ internal sealed class TpsTracker
     }
 
     /// <summary>
-    /// What the collapsed strip shows.
-    /// While a turn is live only a measurement from that turn counts, so a brand-new turn with no
-    /// model output yet correctly reads "--" instead of the previous turn's number. Once the turn
-    /// ends its final value is retained, which is the "keep the last turn's TPS" behaviour.
-    /// During tool execution the last model measurement is simply kept — never 0.
-    /// </summary>
-    public double? DisplayTps => Streaming ? SmoothedTps : SmoothedTps ?? LastTurnTps;
-
-    /// <summary>
     /// True when the displayed value is held rather than final: model-output time has accrued since
     /// the last sample, or tool / IO work completed after it, so generation has moved on.
     /// </summary>
     public bool IsHeld =>
         Streaming
-        && SmoothedTps is not null
+        && DisplayTps is not null
         && (_activityAfterMeasurement || MergedModelElapsedMs > _lastFoldGenerationMs);
 
     private bool _activityAfterMeasurement;
@@ -720,8 +743,10 @@ internal sealed class RolloutStreamState
                 case "event_msg":
                     ObserveEventMessage(root);
                     break;
-                case "turn_context":
                 case "response_item":
+                    ObserveResponseItem(root);
+                    break;
+                case "turn_context":
                 case "world_state":
                 case "compacted":
                     break;
@@ -730,6 +755,52 @@ internal sealed class RolloutStreamState
                     break;
             }
         }
+    }
+
+    private static long? TimestampMs(JsonElement root) =>
+        root.TryGetProperty("timestamp", out var value) && value.ValueKind == JsonValueKind.String
+        && value.TryGetDateTimeOffset(out var time) ? time.ToUnixTimeMilliseconds() : null;
+
+    private void ObserveResponseItem(JsonElement root)
+    {
+        if (!Tps.Streaming || !root.TryGetProperty("payload", out var payload)
+            || payload.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        var type = GetString(payload, "type");
+        if (type is not ("function_call" or "custom_tool_call" or "function_call_output" or "custom_tool_call_output"))
+        {
+            return;
+        }
+
+        var hasMeta = payload.TryGetProperty("internal_chat_message_metadata_passthrough", out var meta)
+            && meta.ValueKind == JsonValueKind.Object;
+        var turnId = GetString(payload, "turn_id") ?? (hasMeta ? GetString(meta, "turn_id") : null);
+        if (turnId is not null && turnId != CurrentTurnId)
+        {
+            return;
+        }
+
+        var end = TimestampMs(root);
+        if (type is "function_call_output" or "custom_tool_call_output")
+        {
+            Tps.NoteBoundary(end);
+            return;
+        }
+
+        // The client writes the request before executing it. Its create_time is in
+        // epoch seconds, while the rollout timestamp marks when the item was recorded.
+        long? start = null;
+        if (hasMeta && meta.TryGetProperty("create_time", out var created)
+            && created.ValueKind == JsonValueKind.Number && created.TryGetDouble(out var seconds)
+            && seconds is > 0 and < 253402300800)
+        {
+            start = (long)Math.Round(seconds * 1000);
+        }
+
+        Tps.ObserveToolArguments(start, end);
     }
 
     private void ObserveSessionMeta(JsonElement root)
@@ -770,6 +841,7 @@ internal sealed class RolloutStreamState
         {
             case "task_started":
                 ObserveTaskStarted(payload);
+                Tps.NoteBoundary(TimestampMs(root));
                 break;
             case "task_complete":
                 ObserveTaskComplete(payload);
@@ -921,6 +993,7 @@ internal sealed class RolloutStreamState
             Warnings.Add("item:" + itemType);
         }
 
+        Tps.NoteBoundary(TryGetLong(payload, "completed_at_ms"));
         if (!TpsRules.IsModelOutputItem(itemType))
         {
             // Tool / user / IO time: it must never reach the TPS denominator. It does, however, mean
@@ -932,7 +1005,6 @@ internal sealed class RolloutStreamState
         Tps.ObserveModelOutputItem(
             TryGetLong(payload, "started_at_ms") ?? 0,
             TryGetLong(payload, "completed_at_ms") ?? 0);
-        Tps.RefreshMeasurement();
     }
 
     private void ApplyCumulativeUsage(JsonElement usage, string carrier)
@@ -987,7 +1059,7 @@ internal sealed class RolloutStreamState
 
         TotalTokens = tokensUsed;
         OutputTokens = 0;
-        InputTokens = tokensUsed;
+        InputTokens = 0;
         CachedInputTokens = 0;
         HasCumulativeUsage = true;
     }

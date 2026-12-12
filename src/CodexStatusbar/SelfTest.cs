@@ -65,6 +65,9 @@ internal static class SelfTest
         Section("TPS denominator: union of model windows, tool time excluded");
         RunIntervalUnion(stdout);
 
+        Section("tool argument generation vs tool execution");
+        RunToolTiming();
+
         Section("metric strictness and formatting");
         RunMetricRules(stdout);
 
@@ -422,7 +425,7 @@ internal static class SelfTest
             afterA.ObserveLine(lines[index]);
         }
 
-        Check("turn A: TPS is exact", afterA.Tps.SmoothedTps, 200.0, 1e-9);
+        Check("turn A: TPS is exact", afterA.Tps.DisplayTps, 200.0, 1e-9);
         Check("turn A: LastTurnTps retained", afterA.Tps.LastTurnTps, 200.0, 1e-9);
         Check("turn A: denominator is 4000+3000 = 7000 ms", afterA.Tps.MergedModelElapsedMs, 7000L);
         Check("turn A: 5000 ms CommandExecution NOT in the denominator",
@@ -440,7 +443,7 @@ internal static class SelfTest
             state.ObserveLine(line);
         }
 
-        Check("turn B: TPS is exact", state.Tps.SmoothedTps, 100.0, 1e-9);
+        Check("turn B: TPS is exact", state.Tps.DisplayTps, 100.0, 1e-9);
         Check("turn B: LastTurnTps retained after the turn ends", state.Tps.LastTurnTps, 100.0, 1e-9);
         Check("completed turn keeps its value on the strip", state.Tps.DisplayTps, 100.0, 1e-9);
         Check("state machine reports completed", state.Tps.StateDescription, "completed");
@@ -557,7 +560,7 @@ internal static class SelfTest
         perResponse.ObserveLine(TokenCount(10_000, 9_000, 500));
         perResponse.ObserveLine(TaskComplete("turn-dc"));
         Check("7) the same response via both carriers is counted once", perResponse.Tps.TurnOutputTokens, 500L);
-        Check("7) TPS stays 500 tokens / 4000 ms", perResponse.Tps.SmoothedTps, 125.0, 1e-9);
+        Check("7) TPS stays 500 tokens / 4000 ms", perResponse.Tps.DisplayTps, 125.0, 1e-9);
 
         // 8. turn_token_usage that equals thread_token_usage is the CONVERSATION total, not a turn
         //    total. It must never reach the numerator. (Measured on Codex 26.928.3736.0.)
@@ -568,7 +571,7 @@ internal static class SelfTest
         turnEqualsThread.ObserveLine(TaskComplete("turn-te"));
         Check("8) thread-sized turn_token_usage is not used as the turn numerator",
             turnEqualsThread.Tps.TurnOutputTokens, 900L);
-        Check("8) TPS stays 900 tokens / 2000 ms", turnEqualsThread.Tps.SmoothedTps, 450.0, 1e-9);
+        Check("8) TPS stays 900 tokens / 2000 ms", turnEqualsThread.Tps.DisplayTps, 450.0, 1e-9);
     }
 
     // ---------------------------------------------------------- interval union
@@ -588,7 +591,7 @@ internal static class SelfTest
         Check("overlapping windows union to 10000 ms (a sum would give 11000)",
             overlapping.Tps.MergedModelElapsedMs, 10_000L);
         Check("overlapping windows collapse to one interval", overlapping.Tps.ModelIntervals.Count, 1);
-        Check("TPS uses the union", overlapping.Tps.SmoothedTps, 100.0, 1e-9);
+        Check("TPS uses the union", overlapping.Tps.DisplayTps, 100.0, 1e-9);
 
         // A tool item that overlaps the model windows must not change the union at all.
         var withTool = new RolloutStreamState();
@@ -604,7 +607,7 @@ internal static class SelfTest
             outputTokens: 1_000);
         Check("tool windows do not extend the model union", withTool.Tps.MergedModelElapsedMs, 10_000L);
         Check("tool windows do not create intervals", withTool.Tps.ModelIntervals.Count, 1);
-        Check("TPS unchanged by tool time", withTool.Tps.SmoothedTps, 100.0, 1e-9);
+        Check("TPS unchanged by tool time", withTool.Tps.DisplayTps, 100.0, 1e-9);
 
         // Disjoint windows must still be summed end to end.
         var disjoint = new RolloutStreamState();
@@ -618,7 +621,7 @@ internal static class SelfTest
             outputTokens: 800);
         Check("disjoint windows union to 10000 ms", disjoint.Tps.MergedModelElapsedMs, 10_000L);
         Check("disjoint windows stay two intervals", disjoint.Tps.ModelIntervals.Count, 2);
-        Check("TPS across disjoint windows", disjoint.Tps.SmoothedTps, 80.0, 1e-9);
+        Check("TPS across disjoint windows", disjoint.Tps.DisplayTps, 80.0, 1e-9);
 
         // Adjacent windows merge too (touching endpoints are one continuous span).
         var adjacent = new RolloutStreamState();
@@ -636,10 +639,80 @@ internal static class SelfTest
         stdout.WriteLine("      (a naive sum of durations would have reported 11000 ms / 90.9 tok/s above)");
     }
 
+    // ------------------------------------------------------------ tool timing
+
+    private static void RunToolTiming()
+    {
+        static string Response(string kind, long end, double? created, string turn = "one") =>
+            JsonSerializer.Serialize(new
+            {
+                type = "response_item",
+                timestamp = DateTimeOffset.FromUnixTimeMilliseconds(end),
+                payload = new
+                {
+                    type = kind,
+                    internal_chat_message_metadata_passthrough = new { turn_id = turn, create_time = created }
+                }
+            });
+
+        var state = new RolloutStreamState();
+        state.ObserveLine(TaskStarted("one"));
+        state.ObserveLine(ItemCompleted("one", "AgentMessage", 1000, 2100));
+        state.ObserveLine(Response("custom_tool_call", 3000, 2.0));
+        state.ObserveLine(UsageRecordWithKey(1000, 200, 120, "one", "a"));
+        Check("estimated timing is marked", state.Tps.HasEstimatedTiming, true);
+        Check("estimated rate vs held value", MetricFormat.FormatTps(63.7, false, true), "≈64");
+        Check("a held estimate uses one prefix", MetricFormat.FormatTps(63.7, true, true), "~64");
+        Check("tool arguments overlap text only once", state.Tps.MergedModelElapsedMs, 2000L);
+        Check("first response counts all output", state.Tps.DisplayTps, 60, 1e-9);
+        state.ObserveLine(ItemCompleted("one", "CommandExecution", 3000, 30000));
+        state.ObserveLine(Response("custom_tool_call_output", 30000, 3.0));
+        state.ObserveLine(Response("function_call", 33750, 30.75));
+        Check("pending call holds the previous measurement", state.Tps.DisplayTps, 60, 1e-9);
+        state.ObserveLine(UsageRecordWithKey(2000, 500, 330, "one", "b"));
+        state.ObserveLine(TokenCount(2000, 500, 330));
+        Check("tool-only response extends model time, not by the wait", state.Tps.MergedModelElapsedMs, 5000L);
+        Check("cumulative output over matching generation time", state.Tps.DisplayTps, 90, 1e-9);
+        Check("one measurement per new usage", state.Tps.SampleCount, 2L);
+        state.ObserveLine(Response("function_call", 35000, 34.0, "foreign"));
+        state.ObserveLine(Response("function_call_output", 40000, null));
+        state.ObserveLine(Response("function_call", 41000, null));
+        state.ObserveLine(UsageRecordWithKey(3000, 800, 150, "one", "c"));
+        Check("missing creation time starts after the previous result", state.Tps.MergedModelElapsedMs, 6000L);
+        Check("fallback includes the call's tokens", state.Tps.DisplayTps, 100, 1e-9);
+        state.ObserveLine(TaskComplete("one"));
+        Check("completed turn keeps the ratio", state.Tps.LastTurnTps, 100, 1e-9);
+        state.ObserveLine(TaskStarted("two"));
+        state.ObserveLine(Response("custom_tool_call", 50000, 48.0, "two"));
+        state.ObserveLine(UsageRecordWithKey(100, 0, 140, "two", "d"));
+        Check("a tool-only turn has its own rate", state.Tps.DisplayTps, 70, 1e-9);
+        state.ObserveLine(TaskStarted("three"));
+        state.ObserveLine(Response("function_call", 60000, null, "three"));
+        state.ObserveLine(UsageRecordWithKey(200, 0, 400, "three", "e"));
+        Check("no timing edge must not borrow another turn", state.Tps.DisplayTps is null, true);
+        state.ObserveLine(TaskStarted("four"));
+        state.ObserveLine(ItemCompleted("four", "AgentMessage", 70000, 71000));
+        state.ObserveLine(UsageRecordWithKey(400, 0, 75, "four", "f"));
+        Check("a text-only turn clears the estimate flag", state.Tps.HasEstimatedTiming, false);
+        Check("timing is restored after an unmeasurable turn", state.Tps.DisplayTps, 75, 1e-9);
+        state.ObserveLine(Response("function_call", 72000, 71.0, "four"));
+        state.ObserveLine(UsageRecordWithKey(500, 0, 65, "four", "g"));
+        state.ObserveLine(Response("function_call", 99000, null, "four"));
+        state.ObserveLine(UsageRecordWithKey(600, 0, 70, "four", "h"));
+        Check("no result edge: do not count 27s of unknown wait", state.Tps.DisplayTps is null, true);
+    }
+
     // ------------------------------------------------------------ metric rules
 
     private static void RunMetricRules(TextWriter stdout)
     {
+        var baseline = new TokenSnapshot("root", "", 12345, 0, 0, 0, 0, 0, 0, DateTime.UnixEpoch,
+            BaselineSource: "state-db");
+        Check("a DB-only root has a total, not a cache sample",
+            OverlayPresentationBuilder.BuildCapsuleText(baseline), "⚡ -- tok/s · 12.3K tok · Cache --");
+        Check("DB-only total is not a zero percent cache hit",
+            OverlayPresentationBuilder.BuildCapsuleText(baseline with { InputTokens = 12345 }),
+            "⚡ -- tok/s · 12.3K tok · Cache --");
         Check("cache hit is undefined with no input", MetricFormat.CacheHitPercent(0, 0) is null, true);
         Check("undefined cache renders as --", MetricFormat.FormatCachePercentCompact(0, 0), "--");
         Check("cache hit never exceeds the input basis",
