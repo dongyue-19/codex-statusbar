@@ -699,36 +699,72 @@ internal sealed class RolloutStreamState
 
         using (document)
         {
-            var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object
-                || !root.TryGetProperty("type", out var typeElement)
-                || typeElement.ValueKind != JsonValueKind.String)
-            {
-                Warnings.Add("missing-record-type");
-                return;
-            }
+            ObserveRecord(document.RootElement);
+        }
+    }
 
-            var recordType = typeElement.GetString() ?? string.Empty;
-            switch (recordType)
-            {
-                case "session_meta":
-                    ObserveSessionMeta(root);
-                    break;
-                case "token_usage_record":
-                    ObserveTokenUsageRecord(root);
-                    break;
-                case "event_msg":
-                    ObserveEventMessage(root);
-                    break;
-                case "turn_context":
-                case "response_item":
-                case "world_state":
-                case "compacted":
-                    break;
-                default:
-                    Warnings.Add("record:" + recordType);
-                    break;
-            }
+    // The caller's chunk stays valid until the document is disposed. A final record without
+    // a newline is consumed only if the complete JSON value can be parsed.
+    public bool ObserveUtf8Line(ReadOnlyMemory<byte> bytes, bool atUnterminatedEnd = false)
+    {
+        if (bytes.Span.StartsWith("\uFEFF"u8)) bytes = bytes[3..];
+        var end = bytes.Length;
+        while (end > 0 && bytes.Span[end - 1] is (byte)' ' or (byte)'\r' or (byte)'\t') end--;
+        if (end == 0) return true;
+        if (atUnterminatedEnd && bytes.Span[end - 1] != (byte)'}') return false;
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(bytes[..end]);
+        }
+        catch (JsonException)
+        {
+            if (atUnterminatedEnd) return false;
+            LineCount++;
+            Warnings.Add("malformed-json");
+            return true;
+        }
+
+        using (document)
+        {
+            LineCount++;
+            ObserveRecord(document.RootElement);
+        }
+
+        return true;
+    }
+
+    private void ObserveRecord(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("type", out var typeElement)
+            || typeElement.ValueKind != JsonValueKind.String)
+        {
+            Warnings.Add("missing-record-type");
+            return;
+        }
+
+        var recordType = typeElement.GetString() ?? string.Empty;
+        switch (recordType)
+        {
+            case "session_meta":
+                ObserveSessionMeta(root);
+                break;
+            case "token_usage_record":
+                ObserveTokenUsageRecord(root);
+                break;
+            case "event_msg":
+                ObserveEventMessage(root);
+                break;
+            case "turn_context":
+            case "response_item":
+            case "world_state":
+            case "compacted":
+                break;
+            default:
+                Warnings.Add("record:" + recordType);
+                break;
         }
     }
 
