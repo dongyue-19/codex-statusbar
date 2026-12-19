@@ -1,172 +1,96 @@
-using System.Text;
+using System.Buffers;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace CodexStatusbar;
 
-/// <summary>Outcome of an incremental read attempt.</summary>
 internal enum RolloutUpdateResult
 {
-    /// <summary>No new bytes; nothing changed.</summary>
     Unchanged,
-
-    /// <summary>New complete lines were parsed.</summary>
     Updated,
-
-    /// <summary>The file shrank or its first line changed (truncate / rotate / replace): re-seed from the tail.</summary>
     NeedsReinitialize
 }
 
 /// <summary>
-/// Offset-based incremental reader for one rollout JSONL file.
-///
-/// Restart recovery reads only the last <see cref="TpsRules.TailReadBytes"/> bytes, then tracks
-/// appends from the byte offset where that tail read ended. Parsing is therefore O(new bytes) and
-/// sessions of 70-270 MB are never read whole. A partially written trailing line is kept for the
-/// next read and never parsed.
+/// Incremental JSONL reader. The physical read cursor includes a pending fragment; the public
+/// offset ends at the last consumed record. Only the former is used for the next file read.
 /// </summary>
 internal sealed class RolloutReader
 {
     private const int HeadProbeBytes = 64 * 1024;
+    private const int ChunkBytes = 64 * 1024;
+    private const int MaximumRecordBytes = 32 * 1024 * 1024;
 
-    private byte[] _pending = [];
+    private ArrayBufferWriter<byte>? _pending;
+    private long _readEnd;
+    private bool _discardUntilNewline;
     private string? _headIdentity;
+    private RolloutFileStamp? _fileStamp;
     private bool _initialized;
 
-    public RolloutReader(string path)
-    {
-        Path = path;
-        State = new RolloutStreamState();
-    }
+    public RolloutReader(string path) => Path = path;
 
     public string Path { get; }
-
-    public RolloutStreamState State { get; }
-
-    /// <summary>Byte offset of the end of the last successfully parsed complete line.</summary>
-    public long Offset { get; private set; }
-
-    /// <summary>Total bytes handed to the parser so far (for the debug log).</summary>
+    public RolloutStreamState State { get; private set; } = new();
+    public long Offset => _readEnd - (_pending?.WrittenCount ?? 0);
     public long ParsedBytes { get; private set; }
-
-    /// <summary>True when the tail read produced at least one cumulative reading.</summary>
     public bool RecoveredFromRollout => State.HasRolloutUsage;
-
     public bool IsInitialized => _initialized;
-
-    /// <summary>First physical line's session_meta id, used to detect file replacement/rotation.</summary>
     public string? HeadIdentity => _headIdentity;
+    public long TailWindowBytes { get; private set; } = TpsRules.TailReadBytes;
+    public bool TailWasExtended { get; private set; }
 
     /// <summary>
-    /// Rebuilds state from the tail of the file only. The tail window may start inside an
-    /// unfinished turn; <see cref="TpsTracker.TurnItemsComplete"/> then stays true only if the
-    /// turn's <c>task_started</c> was inside the window, so a half-observed turn reports unknown TPS
-    /// rather than 0.
-    ///
-    /// The window starts at <see cref="TpsRules.TailReadBytes"/> (the bounded fast path) and is
-    /// extended backwards, doubling, until a cumulative usage reading is found or the whole file has
-    /// been covered. The window must never be assumed to be "always enough": a future Codex could
-    /// emit one enormous record, or a pathological session could hold no usable usage at all.
-    /// Extending only happens when the tail genuinely had nothing, which the 501-file corpus shows
-    /// essentially never occurs, so the usual cost stays O(4 MB).
+    /// Replay the 4 MiB tail, widening when no cumulative usage has been recovered.
+    /// Even a recovery window covering the whole file is streamed, not allocated as one array.
     /// </summary>
     public void Initialize()
     {
-        State.Tps.ResetTurn();
-        ResetState();
+        TailWasExtended = false;
+        TailWindowBytes = TpsRules.TailReadBytes;
+        _initialized = false;
+        _fileStamp = null;
+        _headIdentity = null;
+        ResetReplay(0);
 
         using var stream = OpenRead();
-        if (stream is null)
+        if (stream is not null)
         {
-            _initialized = true;
-            return;
-        }
-
-        var length = SafeLength(stream);
-        _headIdentity = ReadHeadIdentity(stream);
-
-        if (length <= 0)
-        {
-            _initialized = true;
-            return;
-        }
-
-        var window = (long)TpsRules.TailReadBytes;
-        var extended = false;
-
-        while (true)
-        {
-            var tailStart = Math.Max(0, length - window);
-            var bytes = ReadRange(stream, tailStart, length);
-            ParsedBytes += bytes.Length;
-
-            if (tailStart > 0)
+            _fileStamp = RolloutFileStamp.Read(stream.SafeFileHandle);
+            var length = stream.Length;
+            _headIdentity = ReadHeadIdentity(stream);
+            var window = (long)TpsRules.TailReadBytes;
+            while (length > 0)
             {
-                // The window almost certainly starts mid-line: drop through the first newline.
-                var firstNewline = Array.IndexOf(bytes, (byte)'\n');
-                if (firstNewline < 0)
+                var start = Math.Max(0, length - window);
+                ResetReplay(start);
+                if (start > 0)
                 {
-                    // One single record longer than the whole window. Nothing parseable in it; widen
-                    // rather than give up, unless we already have the entire file.
-                    if (tailStart == 0)
-                    {
-                        _pending = bytes;
-                        Offset = length;
-                        State.Warnings.Add("oversized-single-record");
-                        break;
-                    }
-
-                    window = NextWindow(window, length);
-                    extended = true;
-                    continue;
+                    stream.Position = start - 1;
+                    _discardUntilNewline = stream.ReadByte() != '\n';
                 }
 
-                bytes = bytes[(firstNewline + 1)..];
+                ReadThrough(stream, length);
+
+                if (State.HasCumulativeUsage || start == 0)
+                {
+                    break;
+                }
+
+                window = window > length / 2 ? length : window * 2;
+                TailWasExtended = true;
             }
 
-            ConsumeCompleteLines(bytes);
-            Offset = length - _pending.Length;
-
-            if (State.HasCumulativeUsage || tailStart == 0 || window >= length)
+            if (TailWasExtended)
             {
-                break;
+                TailWindowBytes = Math.Min(window, length);
             }
-
-            // No usage recovered yet: look further back, but re-parse from scratch each time (state
-            // must reflect the whole window, not a partial one).
-            State.Tps.ResetTurn();
-            ResetState();
-            window = NextWindow(window, length);
-            extended = true;
-        }
-
-        if (extended)
-        {
-            TailWindowBytes = Math.Min(window, length);
         }
 
         _initialized = true;
     }
 
-    /// <summary>
-    /// Size of the window that actually produced the recovered state; equals the 4 MB fast path when
-    /// no backward extension was needed. Reported in the debug log.
-    /// </summary>
-    public long TailWindowBytes { get; private set; } = TpsRules.TailReadBytes;
-
-    /// <summary>True when the tail window had to be widened past the 4 MB fast path.</summary>
-    public bool TailWasExtended { get; private set; }
-
-    private long NextWindow(long window, long length)
-    {
-        TailWasExtended = true;
-        var doubled = window * 2;
-        return Math.Min(doubled > window ? doubled : length, length);
-    }
-
-    /// <summary>
-    /// Parses only bytes appended since the previous call. Returns
-    /// <see cref="RolloutUpdateResult.NeedsReinitialize"/> when the file shrank or was replaced, in
-    /// which case the caller must call <see cref="Initialize"/> again.
-    /// </summary>
     public RolloutUpdateResult TryUpdate()
     {
         if (!_initialized)
@@ -180,240 +104,228 @@ internal sealed class RolloutReader
             return RolloutUpdateResult.Unchanged;
         }
 
-        var length = SafeLength(stream);
-        if (length < Offset)
+        var stamp = RolloutFileStamp.Read(stream.SafeFileHandle);
+        var length = stream.Length;
+        if (length < _readEnd || length - _readEnd > TpsRules.TailReadBytes)
         {
-            // Size shrank: the file was truncated or replaced. A fresh tail read is the only safe move.
             return RolloutUpdateResult.NeedsReinitialize;
         }
 
-        var identity = ReadHeadIdentity(stream);
-        if (!string.Equals(identity, _headIdentity, StringComparison.Ordinal))
+        if (_fileStamp is { } old && stamp is { } current
+            && (!old.SameFile(current) || (length == _readEnd && old.LastWrite != current.LastWrite)))
         {
-            // First physical line changed: this is a different session at the same path.
+            // Detect atomic replacement even if length, timestamp and session id are unchanged.
+            // A same-length in-place rewrite can also replace counters without changing the id.
             return RolloutUpdateResult.NeedsReinitialize;
         }
 
-        var appended = length - Offset;
-        if (appended <= 0)
+        if (length != _readEnd || stamp is null || _fileStamp is null)
+        {
+            // Keep detecting a truncate-and-grow on the same file handle when the header changes.
+            if (!string.Equals(_headIdentity, ReadHeadIdentity(stream), StringComparison.Ordinal))
+            {
+                return RolloutUpdateResult.NeedsReinitialize;
+            }
+        }
+
+        _fileStamp = stamp;
+        if (length == _readEnd)
         {
             return RolloutUpdateResult.Unchanged;
         }
 
-        if (appended > TpsRules.TailReadBytes)
-        {
-            // Slept too long / huge burst: cheaper and bounded to re-seed from the tail.
-            return RolloutUpdateResult.NeedsReinitialize;
-        }
-
-        var bytes = ReadRange(stream, Offset, length);
-        ParsedBytes += bytes.Length;
-        ConsumeCompleteLines(bytes);
-        Offset = length - _pending.Length;
+        ReadThrough(stream, length);
         return RolloutUpdateResult.Updated;
     }
 
-    private void ResetState()
+    private void ResetReplay(long start)
     {
-        State.InputTokens = 0;
-        State.CachedInputTokens = 0;
-        State.OutputTokens = 0;
-        State.ReasoningOutputTokens = 0;
-        State.TotalTokens = 0;
-        State.ContextUsedTokens = 0;
-        State.ContextWindowTokens = 0;
-        State.HasCumulativeUsage = false;
-        State.HasRolloutUsage = false;
-        State.CurrentTurnId = null;
-        State.Warnings.Clear();
-        State.LineCount = 0;
-        _pending = [];
-        Offset = 0;
+        State = new RolloutStreamState();
+        _pending = null;
+        _readEnd = start;
+        // The first fragment of a nonzero tail may not be the start of a JSON record.
+        _discardUntilNewline = start > 0;
         ParsedBytes = 0;
     }
 
-    /// <summary>
-    /// Splits on newlines and parses every complete line. The trailing fragment is only parsed when
-    /// it is already valid JSON (i.e. the writer finished the line but has not yet flushed the
-    /// newline); a genuinely half-written line stays pending.
-    /// </summary>
-    private void ConsumeCompleteLines(byte[] bytes)
+    private void ReadThrough(FileStream stream, long end)
     {
-        var buffer = _pending.Length == 0 ? bytes : Concat(_pending, bytes);
-        if (buffer.Length == 0)
+        var chunk = ArrayPool<byte>.Shared.Rent(ChunkBytes);
+        try
         {
-            _pending = [];
-            return;
-        }
-
-        var start = 0;
-        var lastNewline = Array.LastIndexOf(buffer, (byte)'\n');
-        if (lastNewline >= 0)
-        {
-            while (start <= lastNewline)
+            stream.Position = _readEnd;
+            while (_readEnd < end)
             {
-                var end = Array.IndexOf(buffer, (byte)'\n', start);
-                if (end < 0 || end > lastNewline)
+                var count = stream.Read(chunk, 0, (int)Math.Min(end - _readEnd, ChunkBytes));
+                if (count == 0)
                 {
-                    end = lastNewline;
+                    break;
                 }
 
-                ParseLine(buffer, start, end - start);
-                start = end + 1;
+                ConsumeChunk(chunk.AsMemory(0, count));
+                _readEnd += count;
+                ParsedBytes += count;
             }
-        }
 
-        var tail = buffer[start..];
-        if (tail.Length == 0)
-        {
-            _pending = [];
-            return;
-        }
-
-        var text = Encoding.UTF8.GetString(tail).Trim();
-        if (text.Length > 0 && text.StartsWith('{') && text.EndsWith('}'))
-        {
-            // A complete record whose trailing newline has not been flushed yet. A genuinely
-            // half-written line never parses, so it stays pending for the next read.
-            State.ObserveLine(text);
-            _pending = [];
-            return;
-        }
-
-        if (tail.Length > TpsRules.TailReadBytes)
-        {
-            // Defensive: an unterminated multi-megabyte fragment is garbage, not a record.
-            State.Warnings.Add("oversized-unterminated-line");
-            _pending = [];
-            return;
-        }
-
-        _pending = tail;
-    }
-
-    private void ParseLine(byte[] buffer, int start, int count)
-    {
-        if (count <= 0)
-        {
-            return;
-        }
-
-        var line = Encoding.UTF8.GetString(buffer, start, count).Trim();
-        if (line.Length == 0)
-        {
-            return;
-        }
-
-        State.ObserveLine(line);
-    }
-
-    private FileStream? OpenRead()
-    {
-        try
-        {
-            return new FileStream(
-                Path,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete,
-                bufferSize: 64 * 1024,
-                FileOptions.SequentialScan);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
-
-    private static long SafeLength(FileStream stream)
-    {
-        try
-        {
-            return stream.Length;
-        }
-        catch (IOException)
-        {
-            return 0;
-        }
-    }
-
-    /// <summary>Reads the first physical line and extracts the session_meta id (authoritative for the root session).</summary>
-    private string? ReadHeadIdentity(FileStream stream)
-    {
-        try
-        {
-            stream.Seek(0, SeekOrigin.Begin);
-            var probe = new byte[HeadProbeBytes];
-            var read = stream.Read(probe, 0, probe.Length);
-            if (read <= 0)
+            if (_pending?.WrittenMemory is { IsEmpty: false } fragment
+                && State.ObserveUtf8Line(fragment, atUnterminatedEnd: true))
             {
-                return null;
+                ClearPending();
             }
-
-            var text = Encoding.UTF8.GetString(probe, 0, read);
-            var newline = text.IndexOf('\n');
-            var firstLine = (newline >= 0 ? text[..newline] : text).Trim();
-            if (firstLine.Length == 0 || !firstLine.StartsWith('{'))
-            {
-                return null;
-            }
-
-            using var document = System.Text.Json.JsonDocument.Parse(firstLine);
-            var root = document.RootElement;
-            if (!root.TryGetProperty("type", out var type)
-                || type.ValueKind != System.Text.Json.JsonValueKind.String
-                || type.GetString() != "session_meta")
-            {
-                return null;
-            }
-
-            if (root.TryGetProperty("payload", out var payload)
-                && payload.ValueKind == System.Text.Json.JsonValueKind.Object
-                && payload.TryGetProperty("id", out var id)
-                && id.ValueKind == System.Text.Json.JsonValueKind.String)
-            {
-                return id.GetString();
-            }
-
-            return "session_meta";
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-            or System.Text.Json.JsonException)
+        finally
         {
-            return null;
+            ArrayPool<byte>.Shared.Return(chunk);
         }
     }
 
-    private static byte[] ReadRange(FileStream stream, long start, long end)
+    private void ConsumeChunk(ReadOnlyMemory<byte> bytes)
     {
-        var count = (int)Math.Max(0, end - start);
-        if (count == 0)
+        while (!bytes.IsEmpty)
         {
-            return [];
-        }
+            var newline = bytes.Span.IndexOf((byte)'\n');
+            var record = newline < 0 ? bytes : bytes[..newline];
+            if (!_discardUntilNewline)
+            {
+                if (newline >= 0 && (_pending?.WrittenCount ?? 0) == 0)
+                {
+                    State.ObserveUtf8Line(record);
+                }
+                else if (!record.IsEmpty)
+                {
+                    BufferFragment(record.Span);
+                }
+            }
 
-        var buffer = new byte[count];
-        stream.Seek(start, SeekOrigin.Begin);
-        var offset = 0;
-        while (offset < count)
-        {
-            var read = stream.Read(buffer, offset, count - offset);
-            if (read <= 0)
+            if (newline < 0)
             {
                 break;
             }
 
-            offset += read;
-        }
+            if (!_discardUntilNewline && _pending?.WrittenMemory is { IsEmpty: false } line)
+            {
+                State.ObserveUtf8Line(line);
+            }
 
-        return offset == count ? buffer : buffer[..offset];
+            ClearPending();
+            _discardUntilNewline = false;
+            bytes = bytes[(newline + 1)..];
+        }
     }
 
-    private static byte[] Concat(byte[] first, byte[] second)
+    private void BufferFragment(ReadOnlySpan<byte> bytes)
     {
-        var result = new byte[first.Length + second.Length];
-        first.CopyTo(result, 0);
-        second.CopyTo(result, first.Length);
-        return result;
+        _pending ??= new ArrayBufferWriter<byte>(ChunkBytes);
+        if (bytes.Length > MaximumRecordBytes - _pending.WrittenCount)
+        {
+            // A pathological field must not allocate the size of the file. Resume at the next
+            // physical record rather than trying to parse a suffix of this line.
+            State.Warnings.Add("oversized-rollout-record");
+            _pending = null;
+            _discardUntilNewline = true;
+            return;
+        }
+
+        _pending.Write(bytes);
+    }
+
+    private void ClearPending()
+    {
+        if (_pending?.Capacity > ChunkBytes)
+        {
+            _pending = null;
+        }
+        else
+        {
+            _pending?.ResetWrittenCount();
+        }
+    }
+
+    internal static FileStream OpenRollout(string path) =>
+        new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
+
+    private FileStream? OpenRead()
+    {
+        try { return OpenRollout(Path); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    private static string? ReadHeadIdentity(FileStream stream)
+    {
+        try
+        {
+            return ReadSessionHeader(stream, payload =>
+                payload.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String
+                    ? id.GetString() : "session_meta");
+        }
+        catch (JsonException) { return null; }
+    }
+
+    // Store only a parsed header result; large payloads later in the file are never decoded here.
+    internal static T? ReadSessionHeader<T>(FileStream stream, Func<JsonElement, T> select, bool forDiscovery = false)
+    {
+        var limit = forDiscovery ? MaximumRecordBytes : HeadProbeBytes;
+        var bytes = ArrayPool<byte>.Shared.Rent(4096);
+        try
+        {
+            stream.Position = 0;
+            var count = 0;
+            while (count < limit)
+            {
+                if (count == bytes.Length)
+                {
+                    var larger = ArrayPool<byte>.Shared.Rent(Math.Min(limit, bytes.Length * 2));
+                    bytes.AsSpan(0, count).CopyTo(larger);
+                    ArrayPool<byte>.Shared.Return(bytes);
+                    bytes = larger;
+                }
+
+                var size = stream.Read(bytes, count, Math.Min(4096, Math.Min(bytes.Length, limit) - count));
+                if (size == 0) break;
+                var newline = bytes.AsSpan(count, size).IndexOf((byte)'\n');
+                count += newline < 0 ? size : newline;
+                if (newline >= 0) break;
+            }
+
+            if (count == 0) return default;
+            var first = bytes.AsMemory(0, count);
+            if (first.Span.StartsWith("\uFEFF"u8)) first = first[3..];
+            using var document = JsonDocument.Parse(first);
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String
+                && type.ValueEquals("session_meta"u8)
+                && root.TryGetProperty("payload", out var payload) && payload.ValueKind == JsonValueKind.Object
+                ? select(payload)
+                : default;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(bytes);
+        }
+    }
+}
+
+/// <summary>The identity and write time of the file actually opened, not a second lookup by path.</summary>
+internal readonly record struct RolloutFileStamp(uint Volume, ulong FileId, ulong LastWrite)
+{
+    public bool SameFile(RolloutFileStamp other) => Volume == other.Volume && FileId == other.FileId;
+
+    public static RolloutFileStamp? Read(SafeFileHandle handle) =>
+        OperatingSystem.IsWindows() && GetFileInformationByHandle(handle, out var info)
+            ? new(info.Volume, Join(info.IndexHigh, info.IndexLow), Join(info.WriteHigh, info.WriteLow))
+            : null;
+
+    private static ulong Join(uint high, uint low) => ((ulong)high << 32) | low;
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation information);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileInformation
+    {
+        public uint Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
     }
 }

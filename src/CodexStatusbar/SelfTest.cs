@@ -21,7 +21,7 @@ namespace CodexStatusbar;
 ///   * both usage carriers work, and no carrier combination double counts;
 ///   * the TPS state machine (waiting / generating / completed) and the no-fabrication rule.
 /// </summary>
-internal static class SelfTest
+internal static partial class SelfTest
 {
     private static int _failures;
     private static int _checks;
@@ -70,6 +70,10 @@ internal static class SelfTest
 
         Section("TPS state machine");
         RunStateMachine(stdout);
+
+        Section("rollout reader: fragments, file replacement and bounded recovery");
+        RunRolloutReaderChecks();
+        RunRolloutNotificationChecks();
 
         Section("overlay presentation: transparency, shadow, position model");
         RunOverlayPresentation(stdout);
