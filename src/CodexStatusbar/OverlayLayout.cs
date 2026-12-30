@@ -97,9 +97,8 @@ internal static class OverlayLayoutCalculator
     // All four were measured on the real composer at 150% (composer right 2100, composer bottom
     // 1439, Context left 1708, row centre 1406, window right 2356, window bottom 1468) and are
     // bottom-right anchored: they describe where the toolbar's right-hand cluster sits relative to
-    // a container corner, which is what survives a window resize. They are the last two rungs of
-    // the ladder and exist so that a Codex update which hides its accessibility tree degrades to a
-    // slightly wrong position rather than to no strip at all.
+    // a container corner. They are retained for diagnostics only: an estimate is not a safe
+    // position to paint when the composer is being replaced.
     private const double ComposerRightReserveDip = 261.3;
     private const double ComposerBottomReserveDip = 22.0;
     private const double WindowRightReserveDip = 432.0;
@@ -131,7 +130,7 @@ internal static class OverlayLayoutCalculator
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.HostWindow);
 
-        if (request.Dock is { } dock && dock.Source != ComposerReferenceSource.None)
+        if (request.Dock is { } dock)
         {
             return CalculateDocked(request, dock);
         }
@@ -283,7 +282,7 @@ internal static class OverlayLayoutCalculator
         var dpi = host.Dpi == 0 ? 96u : host.Dpi;
         var scalePercent = ManualAttachmentRules.SanitizeScale(request.ScalePercent);
         var workingArea = host.WorkingArea;
-        if (workingArea.IsEmpty)
+        if (!dock.HasReference || workingArea.IsEmpty)
         {
             return Hidden(host.Dpi, ExpansionDirection.Down, scalePercent);
         }
@@ -315,10 +314,8 @@ internal static class OverlayLayoutCalculator
         var leftLimit = ResolveStripLeftLimit(dock, visibleHost, dpi);
         if (desired.Left < leftLimit)
         {
-            // The strip would sit on top of the composer's own buttons. The responsive policy is
-            // expected to have shortened it already; if it still does not fit, keep it out of the way
-            // rather than printing text over the toolbar.
-            desired = desired with { X = leftLimit };
+            // The budget changed mid-frame. Pushing right would cover the model or send button.
+            return Hidden(host.Dpi, ExpansionDirection.Down, scalePercent);
         }
 
         var capsuleScreen = ClampToVisible(

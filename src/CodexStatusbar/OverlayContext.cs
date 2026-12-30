@@ -546,8 +546,6 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             _settings.ManualPlacementEnabled = true;
             _settings.Save(_settingsPath);
 
-            // The accessibility tree is only queried while the strip is docked.
-            _dockTracker.Enabled = mode == OverlayPositionMode.ComposerContextLeft;
             UpdateManualMenuState();
             if (_currentTarget is not null && !_manuallyHidden)
             {
@@ -730,7 +728,8 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     {
         _routeMonitor.Start();
         _monitor ??= CreateMonitor();
-        _dockTracker.Enabled = _settings.PositionMode == OverlayPositionMode.ComposerContextLeft;
+        // Placement can be manual, but visibility always requires the chat toolbar.
+        _dockTracker.Enabled = true;
 
         // Everything below belonged to a previous Codex process, or to none. Clearing it here is what
         // makes "close Codex, open Codex again" behave exactly like a first attach: no old HWND, no
@@ -1485,12 +1484,24 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             {
                 try
                 {
-                    if (Volatile.Read(ref _disposed) == 0 && task.Status == TaskStatus.RanToCompletion)
+                    if (Volatile.Read(ref _disposed) == 0 && task.Status == TaskStatus.RanToCompletion
+                        && ReferenceEquals(monitor, _monitor))
                     {
                         _pendingSnapshot = task.Result.Snapshot;
                         _pendingSessionVersion = task.Result.Version;
                         _pendingThreadId = task.Result.ThreadId;
                         _pendingRouteStatus = task.Result.RouteStatus;
+
+                        // Follow the visible route even when token statistics are pinned to a
+                        // different thread. Older clients only expose the session via SQLite.
+                        var visibleThread = _pendingRouteStatus.ThreadId ?? _pendingThreadId;
+                        if (_dockTracker.Enabled && _dockTracker.ObserveThread(visibleThread))
+                        {
+                            _lastDockReferenceRect = default;
+                            _responsiveLevel = 0;
+                            CollapseAndHide();
+                            _debug.Event("position: thread changed; waiting for a fresh toolbar");
+                        }
                     }
                 }
                 finally
@@ -1543,6 +1554,18 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     /// </summary>
     private void PlaceStrip(CodexWindowTarget target, bool fastPath)
     {
+        if (!_dockTracker.HasVisibleContext(target.HostWindow.Handle.ToInt64()))
+        {
+            CollapseAndHide();
+            _lastDock = ComposerDockSnapshot.Empty;
+            if (!fastPath && _lastPositionSignature is not null)
+            {
+                _debug.Event("position: no visible Context indicator; strip hidden");
+                _lastPositionSignature = null;
+            }
+            return;
+        }
+
         // Docked mode replaces the manual position model entirely: the placement comes from the live
         // UI Automation rectangle, never from a saved coordinate.
         var dock = ResolveDock(target);
@@ -1550,7 +1573,7 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         Size? dockedSize = null;
         if (dock is not null)
         {
-            dockedSize = ResolveDockedCapsuleSize(target, dock);
+            dockedSize = dock.HasReference ? ResolveDockedCapsuleSize(target, dock) : null;
             if (dockedSize is null)
             {
                 // Nothing fits between the composer's own buttons and the Context indicator. Hiding is
@@ -1770,9 +1793,8 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     /// <summary>
     /// The dock reference for this frame, or null when the strip is not in the docked mode.
     ///
-    /// <para>When UI Automation has nothing yet — and only then — the snapshot degrades to the
-    /// window-level rung, which is still bottom-right anchored with measured DIP offsets rather than
-    /// a fraction of the window.</para>
+    /// <para>A missing toolbar is distinct from manual mode. Keep the window-level source for
+    /// diagnostics, but never paint at estimated coordinates.</para>
     /// </summary>
     private ComposerDockSnapshot? ResolveDock(CodexWindowTarget target)
     {
@@ -1908,7 +1930,7 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         // longer is what would print the full strip over the permission chip, so a level is only ever
         // raised once the reference rectangle has stopped moving.
         var referenceMoved = dock.ReferenceRect != _lastDockReferenceRect;
-        if (referenceMoved && chosen > _responsiveLevel)
+        if (referenceMoved && chosen >= 0 && chosen < _responsiveLevel && _responsiveLevel < widths.Length)
         {
             chosen = _responsiveLevel;
         }
@@ -2016,7 +2038,8 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             }
         }
 
-        if (_manualAttachment.IsEditing || _currentTarget is null)
+        if (_manualAttachment.IsEditing || _currentTarget is null
+            || !_dockTracker.HasVisibleContext(_currentTarget.HostWindow.Handle.ToInt64()))
         {
             return;
         }
@@ -2047,7 +2070,6 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
 
             _settings.PositionMode = OverlayPositionMode.FollowCodex;
             _settings.ManualPlacementEnabled = true;
-            _dockTracker.Enabled = false;
             _settings.Save(_settingsPath);
         }
 
@@ -2271,6 +2293,13 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         ManualAttachmentTransition transition,
         bool applyLayout)
     {
+        if (!_dockTracker.HasVisibleContext(target.HostWindow.Handle.ToInt64()))
+        {
+            _targetHighlight.ClearTarget();
+            CollapseAndHide();
+            return;
+        }
+
         if (transition.HighlightBounds is IntRect highlight && !highlight.IsEmpty)
         {
             _targetHighlight.ShowTarget(highlight);

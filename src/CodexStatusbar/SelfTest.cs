@@ -260,40 +260,90 @@ internal static class SelfTest
         Check("the strip's height follows the native line box", size.Height, 33L);
         Check("the strip's width is the measured text plus padding", size.Width, 330L);
 
-        foreach (var (label, dock, expectedRight) in new[]
+        // On a 2560 px host the window estimate would put text over the model and send
+        // buttons. An incomplete toolbar must stay hidden until a real control is measured.
+        var desktop = host with
         {
-            ("uia-context", context, 1708 - 15),
-            ("uia-model", modelOnly, 1738 - 30 - 15),
-            ("uia-composer", composerOnly, 2100 - 392 - 15),
-            ("window-fallback", windowOnly, 2356 - 648 - 15)
-        })
+            WindowBounds = new IntRect(0, 0, 2560, 1368),
+            ExtendedFrameBounds = new IntRect(0, 0, 2560, 1368)
+        };
+        var otherImage = context with { ElementName = "Plugin", ClassName = "text-codex-description" };
+        Check("page: a hidden but still named indicator must not enable the strip",
+            (context with { IsOffscreen = true }).HasReference, false);
+        Check("page: visible indicator does not need a desktop hit test",
+            (context with { IsOffscreen = false }).HasReference, true);
+        foreach (var missing in new[] { windowOnly, composerOnly, modelOnly, otherImage, ComposerDockSnapshot.Empty })
         {
-            var layout = OverlayLayoutCalculator.Calculate(new OverlayLayoutRequest(
-                host,
-                AnchorMode.TitleBarTopRight,
-                RequestExpanded: false,
-                ExpandedRowCount: 0,
-                ShowContextProgress: false,
-                ManualCapsuleTopLeft: null,
-                ScalePercent: 100,
-                CapsuleSize: size,
-                Dock: dock,
-                ContextGapDip: 10d));
-            // In the collapsed state WindowBounds is the strip's on-screen rectangle; CapsuleBounds is
-            // the same rectangle expressed in window-client coordinates for the renderer.
-            var placed = layout.WindowBounds;
-            Check(
-                $"{label}: the strip's right edge sits 10 DIP left of the reference",
-                placed.Right,
-                expectedRight);
-            Check(
-                $"{label}: placed in the collapsed state",
-                layout.State == OverlayVisualState.Collapsed, true);
-            Check(
-                $"{label}: the client capsule fills the window",
-                layout.CapsuleBounds.Width == placed.Width && layout.CapsuleBounds.Height == placed.Height,
-                true);
+            var waitingLayout = OverlayLayoutCalculator.Calculate(new OverlayLayoutRequest(
+                desktop, AnchorMode.TitleBarTopRight, false, 0, false, null, 100, size, missing, 10d));
+            Check($"switch: {missing.DescribeSource()} never draws an estimate",
+                waitingLayout.State, OverlayVisualState.HiddenForSpace);
         }
+
+        var newContext = context with
+        {
+            ReferenceRect = new IntRect(1484, 1299, 25, 24),
+            RowRect = new IntRect(1514, 1290, 186, 42),
+            ComposerRect = new IntRect(715, 1197, 1105, 147),
+            LeftClusterRect = new IntRect(715, 1290, 153, 42)
+        };
+        var recovered = OverlayLayoutCalculator.Calculate(new OverlayLayoutRequest(
+            desktop, AnchorMode.TitleBarTopRight, false, 0, false, null, 100, size, newContext, 10d));
+        Check("switch: recovered strip ends at the new icon minus 15 px", recovered.WindowBounds.Right, 1469L);
+        var squeezed = newContext with { LeftClusterRect = new IntRect(715, 1290, 650, 42) };
+        var cramped = OverlayLayoutCalculator.Calculate(new OverlayLayoutRequest(
+            desktop, AnchorMode.TitleBarTopRight, false, 0, false, null, 100, size, squeezed, 10d));
+        Check("switch: a stale wide strip cannot be pushed across the icon",
+            cramped.State, OverlayVisualState.HiddenForSpace);
+        Check("switch: a thumbnail above the toolbar is not its anchor",
+            (newContext with { ReferenceRect = new IntRect(734, 1045, 182, 182) }).HasReference, false);
+        Check("switch: a pending attachment cannot replace the Context icon",
+            (newContext with { ElementName = "attachment.png", ClassName = "thumbnail",
+                ReferenceRect = new IntRect(734, 1045, 182, 182), RowRect = default }).HasReference, false);
+
+        // Replay A -> B -> C on the same HWND while an old UIA walk is still in flight.
+        using var tracker = new ComposerDockTracker(() => new IntPtr(1));
+        tracker.ObserveThread("A");
+        var original = tracker.Generation;
+        tracker.Publish(context, original);
+        Check("page: an old rectangle without a live UIA read is not visible",
+            tracker.HasVisibleContext(context.WindowHandle), false);
+        Check("page: another window cannot inherit the strip", tracker.HasVisibleContext(2), false);
+        Check("page: English Context label is recognised",
+            (context with { ElementName = "Context usage: 10%" }).HasReference, true);
+        var localizedIcon = context with { ElementName = "Utilisation du contexte : 13 %" };
+        Check("page: a localized percentage on the Context icon is valid", localizedIcon.HasReference, true);
+        Check("page: an arbitrary percentage is not a Context indicator",
+            (localizedIcon with { ClassName = "text-codex-description" }).HasReference, false);
+        Check("page: the icon classes alone are not enough",
+            (localizedIcon with { ElementName = "Attachment" }).HasReference, false);
+        Check("page: unfocused composer", ComposerDockTracker.IsComposerEditor("ProseMirror"), true);
+        Check("page: a focused composer remains discoverable after a thread switch",
+            ComposerDockTracker.IsComposerEditor("ProseMirror ProseMirror-focused"), true);
+        Check("page: class order and spacing are not significant",
+            ComposerDockTracker.IsComposerEditor("active  ProseMirror\tProseMirror-focused"), true);
+        Check("page: an editor descendant is not the composer",
+            ComposerDockTracker.IsComposerEditor("ProseMirror-trailingBreak"), false);
+        Check("page: a focus marker by itself is not the composer",
+            ComposerDockTracker.IsComposerEditor("ProseMirror-focused"), false);
+        Check("switch: another sample in A keeps the cheap path", tracker.ObserveThread("a"), false);
+        Check("switch: a valid reference survives ordinary polling", tracker.Latest == context, true);
+        Check("switch: switching to B requests discovery", tracker.ObserveThread("B"), true);
+        var intermediate = tracker.Generation;
+        Check("switch: A is hidden before the next UIA read", tracker.Latest.HasReference, false);
+        tracker.Publish(context, original);
+        Check("switch: late results from A stay hidden", tracker.Latest.HasReference, false);
+        tracker.ObserveThread("C");
+        tracker.Publish(newContext, tracker.Generation);
+        tracker.Publish(context, intermediate);
+        Check("switch: a late B measurement cannot displace C", tracker.Latest == newContext, true);
+        Check("switch: no new poll rate when settled", tracker.AccurateRefreshIntervalMs, 250L);
+        Check("switch: a missing icon is retried well before the 20 s safety scan",
+            ComposerDockTracker.NeedsDiscovery(false, TimeSpan.FromSeconds(1)), true);
+        Check("switch: a held icon does not force periodic 1 s scans",
+            ComposerDockTracker.NeedsDiscovery(true, TimeSpan.FromSeconds(1)), false);
+        Check("switch: a stable icon keeps its 20 s safety scan",
+            ComposerDockTracker.NeedsDiscovery(true, TimeSpan.FromSeconds(20)), true);
 
         // Vertical alignment is against the toolbar row's own box, not the icon: the Context icon is
         // 2.5 px below the row centre because of its own `vertical-align: middle`.
@@ -308,6 +358,9 @@ internal static class SelfTest
             size,
             context,
             10d));
+        Check("uia-context: 10 DIP left of the real reference", docked.WindowBounds.Right, 1693L);
+        Check("uia-context: placed in the collapsed state", docked.State, OverlayVisualState.Collapsed);
+        Check("uia-context: the client capsule fills the window", docked.CapsuleBounds.Width, docked.WindowBounds.Width);
         Check(
             "vertical centre matches the toolbar row, not the off-centre icon",
             docked.WindowBounds.Y + (docked.WindowBounds.Height / 2),
