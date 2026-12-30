@@ -18,7 +18,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from verify_metrics import analyze, find_rollout, codex_home  # noqa: E402
+from verify_metrics import GenerationWindows, find_rollout, codex_home  # noqa: E402
 
 
 def parse_debug_log(path):
@@ -123,77 +123,48 @@ def main():
         print("!! warning: official total_tokens != input+output in this file")
         bad += 1
 
-    # TPS cross-check. The monitor's denominator is the UNION of the turn's model-output windows, so
-    # an independent check must union as well, and the monitor's displayed value is EMA-smoothed
-    # (alpha 0.35) so it legitimately sits slightly below the final raw sample.
-    per_turn_intervals = {}
-    per_turn_out = {}
+    # Reconstruct the last response boundary independently of the monitor. An
+    # in-flight item may have added time but no corresponding usage yet.
+    timing = GenerationWindows()
+    final_turn = None
+    raw_ms = raw_out = 0
     seen_samples = set()
     for r in recs:
+        timing.observe(r)
+        if r.get("type") != "token_usage_record":
+            continue
         pl = r.get("payload") or {}
-        if r.get("type") == "event_msg" and pl.get("type") == "item_completed":
-            it = (pl.get("item") or {}).get("type")
-            s, c = pl.get("started_at_ms"), pl.get("completed_at_ms")
-            if it in ("Reasoning", "AgentMessage") and s is not None and c is not None:
-                d_ms = c - s
-                if 0 <= d_ms <= 600_000:
-                    tid = pl.get("turn_id")
-                    per_turn_intervals.setdefault(tid, []).append((s, s + d_ms))
-        elif r.get("type") == "token_usage_record":
-            pl2 = r.get("payload") or {}
-            usage = pl2.get("usage") or {}
-            key = (usage.get("input_tokens"), usage.get("cached_input_tokens"),
-                   usage.get("output_tokens"), usage.get("total_tokens"))
-            if key not in seen_samples:
-                seen_samples.add(key)
-                tid = pl2.get("turn_id")
-                per_turn_out[tid] = per_turn_out.get(tid, 0) + (usage.get("output_tokens") or 0)
-        elif r.get("type") == "event_msg" and pl.get("type") == "token_count":
-            last = (pl.get("info") or {}).get("last_token_usage") or {}
-            key = (last.get("input_tokens"), last.get("cached_input_tokens"),
-                   last.get("output_tokens"), last.get("total_tokens"))
-            if last.get("output_tokens") and key not in seen_samples:
-                seen_samples.add(key)
+        tid = pl.get("turn_id")
+        if tid != final_turn:
+            raw_out = 0
+            final_turn = tid
+        usage = pl.get("usage") or {}
+        key = (tid, usage.get("input_tokens"), usage.get("cached_input_tokens"),
+               usage.get("output_tokens"), usage.get("total_tokens"))
+        if key not in seen_samples:
+            seen_samples.add(key)
+            raw_out += usage.get("output_tokens") or 0
+            raw_ms = timing.elapsed if timing.turn == tid else None
 
-    def union(ivals):
-        if not ivals:
-            return 0
-        ivals = sorted(ivals)
-        total = 0
-        cs, ce = ivals[0]
-        for s, e in ivals[1:]:
-            if s <= ce:
-                ce = max(ce, e)
-            else:
-                total += ce - cs
-                cs, ce = s, e
-        return total + (ce - cs)
-
-    final_turn = None
-    for r in recs:
-        pl = r.get("payload") or {}
-        if r.get("type") == "token_usage_record" and pl.get("turn_id"):
-            final_turn = pl.get("turn_id")
-    raw_ms = union(per_turn_intervals.get(final_turn, []))
-    raw_out = per_turn_out.get(final_turn, 0)
-    raw_tps = (raw_out / raw_ms * 1000) if raw_ms > 0 and raw_out > 0 else None
-    mon_tps = as_float(d, "Last completed TPS")
+    raw_tps = raw_out * 1000 / raw_ms if raw_ms and raw_out else None
+    field = "Current realtime TPS" if d.get("Streaming") == "true" else "Last completed TPS"
+    mon_tps = as_float(d, field)
     mon_merged = as_int(d, "Merged model elapsed ms")
     print()
-    if mon_merged is not None and raw_ms:
+    if mon_merged is not None and timing.elapsed and timing.turn == final_turn:
+        raw_ms = timing.elapsed
         same = mon_merged == raw_ms
         bad += not same
         print(f"{'merged model ms (union)':<28} {str(mon_merged):>14} {str(raw_ms):>14}   "
               f"{'OK' if same else 'MISMATCH'}")
     if raw_tps is None:
-        print(f"{'Last completed TPS':<28} {str(mon_tps):>14} {'not derivable':>14}   "
+        print(f"{field:<28} {str(mon_tps):>14} {'not derivable':>14}   "
               f"{'OK (both absent)' if mon_tps is None else 'CHECK'}")
     else:
-        # EMA smoothing may legitimately sit ~15% below the last raw sample; it must never exceed it.
-        ok = mon_tps is not None and raw_tps * 0.70 <= mon_tps <= raw_tps * 1.001
+        ok = mon_tps is not None and abs(mon_tps - raw_tps) <= 0.051
         bad += not ok
-        print(f"{'Last completed TPS':<28} {str(mon_tps):>14} {round(raw_tps, 1):>14}   "
-              f"{'OK (EMA-smoothed)' if ok else 'MISMATCH'}")
+        print(f"{field:<28} {str(mon_tps):>14} {round(raw_tps, 1):>14}   "
+              f"{'OK' if ok else 'MISMATCH'}")
 
     print()
     if bad:

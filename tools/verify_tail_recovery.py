@@ -12,10 +12,9 @@ import json
 import os
 import sys
 
+from verify_metrics import GenerationWindows
+
 TAIL_BYTES = 4 * 1024 * 1024
-MODEL_ITEM_TYPES = {"Reasoning", "AgentMessage"}
-NON_MODEL_ITEM_TYPES = {"UserMessage", "CommandExecution", "FileChange",
-                        "McpToolCall", "WebSearch", "ImageView"}
 
 
 def parse_records(chunks, carry=b""):
@@ -38,7 +37,9 @@ def summarize(records, state=None):
     st = state or {"thread": None, "input": 0, "cached": 0, "output": 0,
                    "total": 0, "turn": None, "model_ms": 0, "turn_out": 0,
                    "last_turn_tps": None, "records": 0}
+    timing = st.setdefault("timing", GenerationWindows())
     for rec in records:
+        timing.observe(rec)
         t = rec.get("type")
         pl = rec.get("payload") or {}
         st["records"] += 1
@@ -60,6 +61,7 @@ def summarize(records, state=None):
                 st["model_ms"] = 0
                 st["turn_out"] = 0
             st["turn_out"] += u.get("output_tokens") or 0
+            st["model_ms"] = (timing.elapsed or 0) if timing.turn == tid else 0
         elif t == "event_msg" and pl.get("type") == "token_count":
             # Codex <= 0.151 has ONLY this carrier; 0.159 has both and they agree.
             info = pl.get("info") or {}
@@ -70,22 +72,9 @@ def summarize(records, state=None):
                 st["output"] = tu.get("output_tokens") or 0
                 st["total"] = tu.get("total_tokens") or 0
                 st["carrier"] = "token_count"
-            last = info.get("last_token_usage") or {}
-            if last:
-                st["turn_out"] = (last.get("output_tokens") or 0) + st["turn_out"]
-        elif t == "event_msg" and pl.get("type") == "item_completed":
-            item = pl.get("item") or {}
-            if item.get("type") in MODEL_ITEM_TYPES:
-                s, c = pl.get("started_at_ms"), pl.get("completed_at_ms")
-                if s is not None and c is not None:
-                    d = c - s
-                    if 0 <= d <= 600_000:
-                        if pl.get("turn_id") != st["turn"] and st["model_ms"] > 0:
-                            st["last_turn_tps"] = st["turn_out"] / st["model_ms"] * 1000
-                            st["turn"] = pl.get("turn_id")
-                            st["model_ms"] = 0
-                            st["turn_out"] = 0
-                        st["model_ms"] += d
+            # token_count is a second copy on modern sessions, not another response.
+            if not st["turn"] and timing.turn is None:
+                st["turn_out"] += (info.get("last_token_usage") or {}).get("output_tokens") or 0
         elif t == "session_meta":
             st["thread"] = (pl.get("id") or pl.get("session_id"))
     return st
@@ -128,7 +117,7 @@ def main():
             fh.seek(start)
             blob = fh.read()
         first_nl = blob.find(b"\n")
-        tail_blob = blob[first_nl + 1:] if first_nl >= 0 else b""
+        tail_blob = blob if start == 0 else blob[first_nl + 1:] if first_nl >= 0 else b""
         tail = summarize(parse_records([tail_blob]))
         # tail parse seeded from the state DB (what the monitor actually does)
         report("full parse", full)

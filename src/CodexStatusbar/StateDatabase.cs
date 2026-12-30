@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text.Json;
 
 namespace CodexStatusbar;
 
@@ -50,11 +51,7 @@ internal static class StateDatabase
                 Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             if (!string.IsNullOrWhiteSpace(home))
             {
-                var candidate = Path.Combine(home, "state_5.sqlite");
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
+                return Path.Combine(home, "state_5.sqlite");
             }
         }
 
@@ -68,24 +65,76 @@ internal static class StateDatabase
             return null;
         }
 
-        return QuerySingle(
+        return QueryFirst(
             databasePath,
             $"SELECT {ThreadColumns} FROM threads WHERE id = $id LIMIT 1",
-            threadId);
+            threadId, ReadThread);
     }
 
     /// <summary>
-    /// The most recently viewed non-archived thread. This is the documented fallback when the
-    /// Codex IPC pipe is unavailable — never an aggregate across all of ~/.codex.
+    /// The desktop persists a local route even on builds that no longer broadcast IPC
+    /// changes. Multiple profiles can have different routes; do not guess between them.
     /// </summary>
-    public static StateThreadRecord? TryReadMostRecentThread(string databasePath) =>
-        QuerySingle(
-            databasePath,
-            $"SELECT {ThreadColumns} FROM threads WHERE archived = 0 " +
-            "ORDER BY recency_at_ms DESC LIMIT 1",
-            null);
+    public static string? TryReadDesktopRoute(string databasePath)
+    {
+        var settings = Path.Combine(Path.GetDirectoryName(databasePath) ?? "", ".codex-global-state.sqlite");
+        var value = QueryFirst(settings,
+            "SELECT min(value) FROM settings WHERE key = 'desktop-last-route-v1' HAVING count(*) = 1",
+            null, row => ReadText(row, 0));
+        if (string.IsNullOrEmpty(value))
+        {
+            return null;
+        }
 
-    private static StateThreadRecord? QuerySingle(string databasePath, string sql, string? parameter)
+        try
+        {
+            using var document = JsonDocument.Parse(value);
+            const string prefix = "/local/";
+            if (document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("route", out var route)
+                && route.ValueKind == JsonValueKind.String && route.GetString() is { } path
+                && path.StartsWith(prefix, StringComparison.Ordinal)
+                && Guid.TryParseExact(path.AsSpan(prefix.Length), "D", out var id))
+            {
+                return id.ToString("D");
+            }
+        }
+        catch (JsonException)
+        {
+            // Unknown client format: try the verified recency fallback.
+        }
+        return null;
+    }
+
+    // Newer state schemas can positively identify a root before its rollout exists.
+    // Missing columns on an older client leave the identity unknown, not trusted.
+    public static bool IsDesktopRoot(string databasePath, string id) =>
+        QueryFirst(databasePath,
+            "SELECT id FROM threads WHERE id = $id AND archived = 0 AND source = 'vscode' " +
+            "AND originator IN ('Codex Desktop', 'codex_work_desktop') AND thread_source = 'user' " +
+            "AND agent_path IS NULL AND agent_role IS NULL LIMIT 1",
+            id, row => ReadText(row, 0)) is not null;
+
+    public static StateThreadRecord? TryReadDesktopThread(
+        string databasePath, string? routeId, Func<StateThreadRecord, bool> isRoot) =>
+        QueryFirst(databasePath,
+            $"SELECT {ThreadColumns} FROM threads WHERE archived = 0 " +
+            (routeId is null ? "ORDER BY recency_at_ms DESC" : "AND id = $id LIMIT 1"),
+            routeId, row =>
+            {
+                var record = ReadThread(row);
+                return isRoot(record) ? record : null;
+            });
+
+    private static StateThreadRecord ReadThread(IntPtr statement) => new(
+        ReadText(statement, 0) ?? string.Empty,
+        ReadText(statement, 1),
+        ReadText(statement, 2),
+        sqlite3_column_int64(statement, 3),
+        sqlite3_column_int64(statement, 4));
+
+    private static T? QueryFirst<T>(string databasePath, string sql, string? parameter, Func<IntPtr, T?> read)
+        where T : class
     {
         if (!File.Exists(databasePath))
         {
@@ -120,17 +169,15 @@ internal static class StateDatabase
                 }
             }
 
-            if (sqlite3_step(statement) != SqliteRow)
+            while (sqlite3_step(statement) == SqliteRow)
             {
-                return null;
+                if (read(statement) is { } value)
+                {
+                    return value;
+                }
             }
 
-            return new StateThreadRecord(
-                ReadText(statement, 0) ?? string.Empty,
-                ReadText(statement, 1),
-                ReadText(statement, 2),
-                sqlite3_column_int64(statement, 3),
-                sqlite3_column_int64(statement, 4));
+            return null;
         }
         catch (Exception exception) when (exception is DllNotFoundException
             or EntryPointNotFoundException

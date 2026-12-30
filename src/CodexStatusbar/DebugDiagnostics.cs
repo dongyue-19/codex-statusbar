@@ -527,14 +527,16 @@ internal sealed class DebugDiagnostics
         Append(builder, "Turn:", string.IsNullOrWhiteSpace(snapshot.TurnId) ? "--" : snapshot.TurnId!);
         Append(builder, "Streaming:", snapshot.Streaming ? "true" : "false");
         Append(builder, "TPS state:", snapshot.TpsState);
+        Append(builder, "TPS estimated:", snapshot.TpsEstimated ? "true" : "false");
         Append(builder, "Input:", snapshot.InputTokens.ToString(CultureInfo.InvariantCulture));
         Append(builder, "Cached:", snapshot.CachedInputTokens.ToString(CultureInfo.InvariantCulture));
         Append(builder, "Output:", snapshot.OutputTokens.ToString(CultureInfo.InvariantCulture));
         Append(
             builder,
             "Total:",
-            (snapshot.InputTokens + snapshot.OutputTokens).ToString(CultureInfo.InvariantCulture));
-        Append(builder, "Cache hit:", MetricFormat.FormatCachePercent(snapshot.InputTokens, snapshot.CachedInputTokens));
+            snapshot.DisplayTotal.ToString(CultureInfo.InvariantCulture));
+        Append(builder, "Cache hit:", snapshot.OnlyDatabaseTotal ? "--" :
+            MetricFormat.FormatCachePercent(snapshot.InputTokens, snapshot.CachedInputTokens));
         Append(
             builder,
             "Merged model elapsed ms:",

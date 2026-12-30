@@ -26,6 +26,7 @@ internal enum RolloutUpdateResult
 internal sealed class RolloutReader
 {
     private const int HeadProbeBytes = 64 * 1024;
+    private const long MaximumTpsRecoveryBytes = 4L * TpsRules.TailReadBytes;
 
     private byte[] _pending = [];
     private string? _headIdentity;
@@ -56,22 +57,20 @@ internal sealed class RolloutReader
     public string? HeadIdentity => _headIdentity;
 
     /// <summary>
-    /// Rebuilds state from the tail of the file only. The tail window may start inside an
-    /// unfinished turn; <see cref="TpsTracker.TurnItemsComplete"/> then stays true only if the
-    /// turn's <c>task_started</c> was inside the window, so a half-observed turn reports unknown TPS
-    /// rather than 0.
+    /// Rebuilds state from the tail. A partial turn can still measure complete responses
+    /// after its first usage boundary. With no sample yet, widen the TPS search up to 16 MB
+    /// so a large tool result does not hide an already observed response.
     ///
     /// The window starts at <see cref="TpsRules.TailReadBytes"/> (the bounded fast path) and is
     /// extended backwards, doubling, until a cumulative usage reading is found or the whole file has
-    /// been covered. The window must never be assumed to be "always enough": a future Codex could
-    /// emit one enormous record, or a pathological session could hold no usable usage at all.
-    /// Extending only happens when the tail genuinely had nothing, which the 501-file corpus shows
-    /// essentially never occurs, so the usual cost stays O(4 MB).
+    /// been covered. The usual cost stays O(4 MB).
     /// </summary>
     public void Initialize()
     {
         State.Tps.ResetTurn();
         ResetState();
+        TailWasExtended = false;
+        TailWindowBytes = TpsRules.TailReadBytes;
 
         using var stream = OpenRead();
         if (stream is null)
@@ -125,13 +124,16 @@ internal sealed class RolloutReader
             ConsumeCompleteLines(bytes);
             Offset = length - _pending.Length;
 
-            if (State.HasCumulativeUsage || tailStart == 0 || window >= length)
+            var tps = State.Tps;
+            var needsOlderTiming = tps.TurnId is not null && !tps.TurnItemsComplete
+                && tps.DisplayTps is null && window < MaximumTpsRecoveryBytes;
+            if ((State.HasCumulativeUsage && !needsOlderTiming) || tailStart == 0 || window >= length)
             {
                 break;
             }
 
-            // No usage recovered yet: look further back, but re-parse from scratch each time (state
-            // must reflect the whole window, not a partial one).
+            // Look further back for cumulative usage or a complete sample. Restart the parser
+            // so neither tokens nor intervals from an overlapping window are counted twice.
             State.Tps.ResetTurn();
             ResetState();
             window = NextWindow(window, length);
