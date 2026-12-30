@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO.Pipes;
 using System.Text;
@@ -730,8 +729,7 @@ internal sealed class TokenLogMonitor : IDisposable
     private readonly string _sessionRoot;
     private readonly string _stateDatabasePath;
     private readonly FileSystemWatcher? _watcher;
-    private readonly ConcurrentQueue<string> _changedPaths = new();
-    private readonly ConcurrentDictionary<string, bool> _rootSessionCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly RolloutChanges _changedPaths;
 
     private RolloutReader? _reader;
     private StateThreadRecord? _stateRecord;
@@ -743,16 +741,21 @@ internal sealed class TokenLogMonitor : IDisposable
     private TokenSnapshot? _lastSnapshot;
     private DateTime _lastStateDatabaseQueryUtc = DateTime.MinValue;
     private string? _lastDesktopRoute;
+    private DateTime _nextDiscoveryScanUtc;
+    private DateTime _nextReaderSearchUtc;
+    private bool _needsDiscovery;
+    private bool _watcherFailed;
 
     // Resolved once: enumerating processes on every poll would be wasteful, and the client's PID
     // and package version do not change while it runs.
     private CodexDesktopInfo _codexInfo = CodexDesktopInfo.Unknown;
     private bool _codexInfoResolved;
 
-    public TokenLogMonitor(string? sessionRoot = null, string? stateDatabasePath = null)
+    public TokenLogMonitor(string? sessionRoot = null, string? stateDatabasePath = null, RolloutChanges? changes = null)
     {
         _sessionRoot = sessionRoot ?? SessionPathResolver.Resolve();
         _stateDatabasePath = stateDatabasePath ?? StateDatabase.ResolvePathForSessionsRoot(_sessionRoot);
+        _changedPaths = changes ?? new RolloutChanges();
 
         if (!Directory.Exists(_sessionRoot))
         {
@@ -763,12 +766,21 @@ internal sealed class TokenLogMonitor : IDisposable
         {
             IncludeSubdirectories = true,
             NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName
-                | NotifyFilters.CreationTime | NotifyFilters.Size,
-            EnableRaisingEvents = true
+                | NotifyFilters.CreationTime | NotifyFilters.Size
         };
         _watcher.Changed += OnLogChanged;
         _watcher.Created += OnLogChanged;
-        _watcher.Renamed += (_, eventArgs) => _changedPaths.Enqueue(eventArgs.FullPath);
+        _watcher.Renamed += OnLogChanged;
+        _watcher.Error += OnWatcherError;
+        try
+        {
+            _watcher.EnableRaisingEvents = true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            _watcher.Dispose();
+            _watcher = null;
+        }
     }
 
     public long ActiveSessionVersion { get; private set; }
@@ -794,6 +806,8 @@ internal sealed class TokenLogMonitor : IDisposable
 
     public TokenSnapshot? Poll(bool forceFullScan = false)
     {
+        var readerBeforePoll = _reader;
+        var changes = _changedPaths.Take();
         var preferred = PreferredThreadId;
         var hasPreferred = !string.IsNullOrWhiteSpace(preferred);
 
@@ -823,9 +837,25 @@ internal sealed class TokenLogMonitor : IDisposable
             }
         }
 
-        DrainChangedPaths();
-        EnsureReader();
-        RefreshReader();
+        if (_selectedThreadId is null)
+        {
+            _needsDiscovery |= changes.NeedsDiscovery || forceFullScan;
+            DiscoverUnroutedSession(changes.Paths);
+        }
+
+        // The watcher helps discover a new rollout; the active reader is checked independently.
+        var thread = _selectedThreadId;
+        if (_reader is null && thread is not null)
+        {
+            var suffix = thread + ".jsonl";
+            EnsureReader(forceFullScan || changes.NeedsDiscovery
+                || changes.Paths.Any(path => path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        if (_reader is not null && ReferenceEquals(readerBeforePoll, _reader))
+        {
+            RefreshReader();
+        }
 
         return BuildSnapshot();
     }
@@ -843,10 +873,8 @@ internal sealed class TokenLogMonitor : IDisposable
             if (_reader.TryUpdate() is RolloutUpdateResult.NeedsReinitialize)
             {
                 _reader.Initialize();
-                if (_reader.RecoveredFromRollout)
-                {
-                    _baselineSource = "rollout-tail";
-                }
+                RestoreReaderBaseline();
+                _cachedSignature = null;
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -855,14 +883,22 @@ internal sealed class TokenLogMonitor : IDisposable
         }
     }
 
-    private void EnsureReader()
+    private void EnsureReader(bool forceSearch)
     {
         if (_selectedThreadId is null || _reader is not null)
         {
             return;
         }
 
-        var path = _readerPath ?? FindRolloutPath(_selectedThreadId);
+        var path = _readerPath;
+        if (path is null)
+        {
+            var now = DateTime.UtcNow;
+            if (!forceSearch && now < _nextReaderSearchUtc) return;
+            _nextReaderSearchUtc = now + StateDatabaseRefreshInterval;
+            path = FindRolloutPath(_selectedThreadId, requireDesktopRoot: !IsForcedPin);
+        }
+
         if (path is null)
         {
             // Brand-new empty conversation: no rollout file yet. Show "-- tok/s", "-- tok", "Cache --"
@@ -874,23 +910,8 @@ internal sealed class TokenLogMonitor : IDisposable
         {
             _reader = new RolloutReader(path);
             _reader.Initialize();
-            if (_reader.TailWasExtended)
-            {
-                // The 4 MB fast path did not recover usage or a usable partial-turn TPS sample.
-                _reader.State.Warnings.Add($"tail-window-extended:{_reader.TailWindowBytes / (1024 * 1024)}MB");
-            }
-
             _readerPath = path;
-            _baselineSource = _reader.RecoveredFromRollout ? "rollout-tail" : "none";
-            if (!_reader.RecoveredFromRollout && _stateRecord is not null)
-            {
-                // Whatever the tail still holds is authoritative; state_5.sqlite only fills a void.
-                _reader.State.ApplyStateDatabaseBaseline(_stateRecord.TokensUsed);
-                if (_reader.State.HasCumulativeUsage)
-                {
-                    _baselineSource = "state-db";
-                }
-            }
+            RestoreReaderBaseline();
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -899,27 +920,74 @@ internal sealed class TokenLogMonitor : IDisposable
         }
     }
 
-    private void OnLogChanged(object sender, FileSystemEventArgs eventArgs) => _changedPaths.Enqueue(eventArgs.FullPath);
-
-    private void DrainChangedPaths()
+    private void RestoreReaderBaseline()
     {
-        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        while (_changedPaths.TryDequeue(out var path))
+        var reader = _reader!;
+        if (reader.TailWasExtended)
         {
-            if (!visited.Add(path))
-            {
-                continue;
-            }
+            reader.State.Warnings.Add($"tail-window-extended:{reader.TailWindowBytes / (1024 * 1024)}MB");
+        }
 
-            if (_reader is not null && path.Equals(_readerPath, StringComparison.OrdinalIgnoreCase))
+        _baselineSource = reader.RecoveredFromRollout ? "rollout-tail" : "none";
+        if (!reader.RecoveredFromRollout && _stateRecord is not null)
+        {
+            reader.State.ApplyStateDatabaseBaseline(_stateRecord.TokensUsed);
+            if (reader.State.HasCumulativeUsage) _baselineSource = "state-db";
+        }
+    }
+
+    private void OnLogChanged(object sender, FileSystemEventArgs eventArgs) => _changedPaths.Add(eventArgs.FullPath);
+
+    private void OnWatcherError(object sender, ErrorEventArgs eventArgs)
+    {
+        _changedPaths.RequireDiscovery();
+        if (eventArgs.GetException() is not InternalBufferOverflowException)
+        {
+            Volatile.Write(ref _watcherFailed, true);
+        }
+    }
+
+    private void DiscoverUnroutedSession(string[] hints)
+    {
+        string? path = FindNewestRoot(hints);
+        var now = DateTime.UtcNow;
+        if (path is null && now >= _nextDiscoveryScanUtc
+            && (_needsDiscovery || _watcher is null || Volatile.Read(ref _watcherFailed)))
+        {
+            // Rate-limit directory recovery, and never promote a worker after an overflow.
+            _nextDiscoveryScanUtc = now + StateDatabaseRefreshInterval;
+            _needsDiscovery = false;
+            try
             {
-                RefreshReader();
+                path = FindNewestRoot(Directory.EnumerateFiles(_sessionRoot, "*.jsonl", SearchOption.AllDirectories));
             }
-            else if (_selectedThreadId is null && IsRootDesktopSession(path))
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                SwitchActiveLog(path, ExtractThreadId(path), "rollout");
+                _needsDiscovery = true;
             }
         }
+
+        if (path is not null)
+        {
+            SwitchActiveLog(path, ExtractThreadId(path), "rollout");
+        }
+    }
+
+    private string? FindNewestRoot(IEnumerable<string> paths)
+    {
+        string? newest = null;
+        var lastWrite = DateTime.MinValue;
+        foreach (var path in paths)
+        {
+            var stamp = SafeGetLastWriteUtc(path);
+            if ((newest is null || stamp > lastWrite) && IsRootDesktopSession(path))
+            {
+                newest = path;
+                lastWrite = stamp;
+            }
+        }
+
+        return newest;
     }
 
     private void SelectPreferredRootSession(string threadId, string source)
@@ -931,7 +999,6 @@ internal sealed class TokenLogMonitor : IDisposable
             // happened before the IPC connection came up — which is the common case, since connecting
             // to the pipe is asynchronous while the state database answers immediately.
             _selectionSource = source;
-            EnsureReader();
             return;
         }
 
@@ -1010,55 +1077,26 @@ internal sealed class TokenLogMonitor : IDisposable
         SwitchActiveLog(File.Exists(record.RolloutPath) ? record.RolloutPath : null, record.Id, source, record);
     }
 
-    private bool IsRootDesktopSession(string path)
+    private static bool IsRootDesktopSession(string path)
     {
-        if (_rootSessionCache.TryGetValue(path, out var cached))
-        {
-            return cached;
-        }
-
         try
         {
-            using var stream = new FileStream(
-                path,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
-            using var reader = new StreamReader(
-                stream,
-                Encoding.UTF8,
-                detectEncodingFromByteOrderMarks: true,
-                bufferSize: 64 * 1024);
-            var firstLine = reader.ReadLine();
-            if (string.IsNullOrWhiteSpace(firstLine))
+            using var stream = RolloutReader.OpenRollout(path);
+            return RolloutReader.ReadSessionHeader(stream, static payload =>
             {
-                // A Created event can land before Codex writes the first line; do not cache the miss.
-                return false;
-            }
-
-            using var document = JsonDocument.Parse(firstLine);
-            var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var type)
-                || type.ValueKind != JsonValueKind.String || type.GetString() != "session_meta"
-                || !root.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object)
-            {
-                return false;
-            }
-
-            // Spawned workers inherit the desktop originator. Check the first physical
-            // session_meta only, never the parent's history replayed inside a child.
-            static string? Text(JsonElement obj, string key) =>
-                obj.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
-            var origin = Text(payload, "originator");
-            var desktop = string.Equals(origin, "Codex Desktop", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(origin, "codex_work_desktop", StringComparison.OrdinalIgnoreCase);
-            var child = Text(payload, "thread_source") == "subagent"
-                || !string.IsNullOrEmpty(Text(payload, "agent_path"))
-                || !string.IsNullOrEmpty(Text(payload, "agent_role"))
-                || (payload.TryGetProperty("source", out var source)
-                    && (source.ValueKind == JsonValueKind.Object && source.TryGetProperty("subagent", out _)
-                        || source.ValueKind == JsonValueKind.String && source.GetString() == "subagent"));
-            return _rootSessionCache[path] = desktop && !child;
+                static string? Text(JsonElement obj, string key) =>
+                    obj.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+                // The recovery scan must not pick a newer worker with an inherited Desktop originator.
+                var origin = Text(payload, "originator");
+                return (string.Equals(origin, "Codex Desktop", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(origin, "codex_work_desktop", StringComparison.OrdinalIgnoreCase))
+                    && Text(payload, "thread_source") != "subagent"
+                    && string.IsNullOrEmpty(Text(payload, "agent_path"))
+                    && string.IsNullOrEmpty(Text(payload, "agent_role"))
+                    && (!payload.TryGetProperty("source", out var source)
+                        || (source.ValueKind != JsonValueKind.Object || !source.TryGetProperty("subagent", out _))
+                            && (source.ValueKind != JsonValueKind.String || !source.ValueEquals("subagent"u8)));
+            }, forDiscovery: true);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
             or JsonException)
@@ -1073,16 +1111,12 @@ internal sealed class TokenLogMonitor : IDisposable
         _selectionSource = source;
         _stateRecord = record ?? TryReadStateRecord(threadId);
         _reader = null;
-        _readerPath = null;
+        _readerPath = path;
+        _nextReaderSearchUtc = DateTime.MinValue;
         _baselineSource = "none";
         _cachedSignature = null;
         _lastSnapshot = null;
         ActiveSessionVersion++;
-        if (path is not null)
-        {
-            _readerPath = path;
-            EnsureReader();
-        }
     }
 
     private StateThreadRecord? TryReadStateRecord(string? threadId)
@@ -1128,18 +1162,7 @@ internal sealed class TokenLogMonitor : IDisposable
 
         var tps = tracker?.DisplayTps;
         var lastTurnTps = tracker?.LastTurnTps;
-        var warnings = state is null ? null : state.Warnings.ToArray();
         var path = _readerPath ?? string.Empty;
-
-        // The unioned model-output windows, rendered as "[start,end] [start,end]".
-        var intervals = tracker is null
-            ? null
-            : tracker.ModelIntervals
-                .Take(12)
-                .Select(interval => string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"[{interval.Start},{interval.End}]"))
-                .ToArray();
 
         var dedupIgnored = (state?.DuplicateUsageReadingsIgnored ?? 0)
             + (tracker?.DuplicateResponseSamplesIgnored ?? 0);
@@ -1171,7 +1194,7 @@ internal sealed class TokenLogMonitor : IDisposable
             lastTurnTps is null ? string.Empty : lastTurnTps.Value.ToString("0.000", CultureInfo.InvariantCulture),
             tracker?.IsHeld == true ? "1" : "0",
             _reader?.Offset.ToString(CultureInfo.InvariantCulture) ?? "0",
-            warnings is null ? string.Empty : string.Join(',', warnings),
+            state is null || state.Warnings.Count == 0 ? string.Empty : string.Join(',', state.Warnings),
             _codexInfo.ProcessId.ToString(CultureInfo.InvariantCulture),
             _codexInfo.Version,
             tracker?.StateDescription ?? "idle",
@@ -1185,6 +1208,11 @@ internal sealed class TokenLogMonitor : IDisposable
         }
 
         _cachedSignature = signature;
+        var warnings = state?.Warnings.ToArray();
+        // Format diagnostic intervals only for a new snapshot.
+        var intervals = tracker?.ModelIntervals.Take(12)
+            .Select(interval => string.Create(CultureInfo.InvariantCulture, $"[{interval.Start},{interval.End}]"))
+            .ToArray();
         _lastSnapshot = new TokenSnapshot(
             threadId,
             path,
@@ -1245,7 +1273,11 @@ internal sealed class TokenLogMonitor : IDisposable
         return fileName.Length >= 36 ? fileName[^36..] : fileName;
     }
 
-    public void Dispose() => _watcher?.Dispose();
+    public void Dispose()
+    {
+        _changedPaths.Dispose();
+        _watcher?.Dispose();
+    }
 }
 
 /// <summary>

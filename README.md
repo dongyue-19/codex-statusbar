@@ -209,16 +209,14 @@ Two measured traps, both fixed and pinned by the self-test:
 
 ### Reading strategy (performance)
 
-* Session files reach 70–270 MB. The file is **never parsed whole**: a bounded **4 MB tail** is
-  read first to recover cumulative usage and turn state, then only **new bytes are parsed** from
-  that offset onward.
+* Session files reach 70–270 MB. Start with a **4 MiB tail** to recover usage and turn state,
+  then read only new bytes. A partial line stays buffered and is not read twice. An idle poll
+  checks the open file's identity and length without decoding its header.
 * If that 4 MB tail yields no cumulative usage, the window is **widened backwards (doubling) until
   usage is found or the file head is reached**, re-parsing each window from scratch so the state
   always reflects the entire window. The fast path stays O(4 MB); the extension is a safety net and
   the debug log flags it (`tail-window-extended:<n>MB`). It never happened once in a 501-file,
   1 GB corpus.
-* With a new conversation the tail read recovers the totals immediately, so restart recovery is
-  instant and history-independent.
 * When a switch lands inside a long turn, TPS uses only complete responses after the first
   observed usage boundary and marks the result as an estimate. If the tail has no usable
   sample, the TPS search can widen to 16 MB. Cumulative output deltas always compare
@@ -228,10 +226,12 @@ Two measured traps, both fixed and pinned by the self-test:
   can select an idle chat over a busier one. If missing or ambiguous, it checks non-archived
   rows in `state_5.sqlite` by recency, validating the first rollout record. Workers can share
   their parent's originator, so the source and agent fields matter too.
-* No hot-loop scanning of `~/.codex`. Change notification is event-driven (`FileSystemWatcher`)
-  with offset-based incremental parsing, so per-update cost is O(new bytes).
-* Per-conversation state is cached as
-  `thread_id → { input, cached, output, current_turn, tps_state }`.
+* Recovery streams each window in 64 KiB chunks rather than allocating the window. Records
+  larger than 32 MiB are skipped with an `oversized-rollout-record` warning so they cannot
+  block recovery of surrounding usage.
+* Change notifications are deduplicated by path and capped at 256 pending paths. An overflow
+  requests discovery if no session is selected. The selected file is checked once per poll even
+  if a notification was lost.
 
 ### Failure behaviour
 
