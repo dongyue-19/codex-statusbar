@@ -777,11 +777,11 @@ regenerates it from *your* Codex build (see §9).
    The value is still shown (it is official data), and the debug log prints the window so you can
    judge. See the accuracy table in §1A.
 6. **Exe is unsigned**, so SmartScreen will warn on first run.
-7. Windows-only. No sub-agent rollouts are merged into a parent conversation's totals (each
-   conversation is reported on its own), and `originator == "Codex Desktop"` is required on the
-   first line, so sub-agent rollouts that replay a parent session are not mistaken for it.
-8. The `desktop` section of the user's `config.toml` can suppress the context-window usage display;
-   that is unrelated to this strip, which reads events rather than UI.
+7. Windows only. Automatic selection accepts a first-line `session_meta` from `Codex Desktop`
+   or `codex_work_desktop`. The monitor checks for worker markers again after file replacement.
+   It never adds a worker's usage to the parent conversation.
+8. If the Context indicator is hidden or unavailable to UI Automation, the strip stays hidden
+   even in manual mode. Token counts still come from the logs.
 9. **Contrast depends on the theme matching the backdrop.** With no capsule behind the text, a strip
    whose theme disagrees with what is under it is harder to read — light text over a light header, for
    instance. The shadow reduces this but cannot remove it; the honest fix is the **主题** menu (or

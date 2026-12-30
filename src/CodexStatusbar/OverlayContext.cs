@@ -1464,7 +1464,7 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
                 var routeStatus = _routeMonitor.GetStatus();
                 if (!monitor.PinActiveSession)
                 {
-                monitor.PreferredThreadId = routeStatus.ThreadId;
+                    monitor.PreferredThreadId = routeStatus.ThreadId;
                 }
                 var snapshot = monitor.Poll();
                 return (

@@ -46,7 +46,7 @@ internal sealed class RolloutReader
     /// Replay the 4 MiB tail, widening when no cumulative usage has been recovered.
     /// Even a recovery window covering the whole file is streamed, not allocated as one array.
     /// </summary>
-    public void Initialize()
+    public bool Initialize(Func<JsonElement, bool>? acceptSession = null)
     {
         TailWasExtended = false;
         TailWindowBytes = TpsRules.TailReadBytes;
@@ -56,44 +56,51 @@ internal sealed class RolloutReader
         ResetReplay(0);
 
         using var stream = OpenRead();
-        if (stream is not null)
+        if (stream is null) return false;
+
+        // Validate the same handle we replay. Replacement can change a root into a worker
+        // between discovery and opening the file, even when the pathname is unchanged.
+        if (acceptSession is not null)
         {
-            _fileStamp = RolloutFileStamp.Read(stream.SafeFileHandle);
-            var length = stream.Length;
-            _headIdentity = ReadHeadIdentity(stream);
-            var window = (long)TpsRules.TailReadBytes;
-            while (length > 0)
+            try
             {
-                var start = Math.Max(0, length - window);
-                ResetReplay(start);
-                if (start > 0)
-                {
-                    stream.Position = start - 1;
-                    _discardUntilNewline = stream.ReadByte() != '\n';
-                }
-
-                ReadThrough(stream, length);
-
-                // A partial turn may have totals but no complete timing sample in the tail.
-                var tps = State.Tps;
-                var needsOlderTiming = tps.TurnId is not null && !tps.TurnItemsComplete
-                    && tps.DisplayTps is null && window < MaximumTpsRecoveryBytes;
-                if (start == 0 || (State.HasCumulativeUsage && !needsOlderTiming))
-                {
-                    break;
-                }
-
-                window = window > length / 2 ? length : window * 2;
-                TailWasExtended = true;
+                if (!ReadSessionHeader(stream, acceptSession, forDiscovery: true)) return false;
             }
+            catch (JsonException) { return false; } // The header may still be in flight.
+        }
 
-            if (TailWasExtended)
+        _fileStamp = RolloutFileStamp.Read(stream.SafeFileHandle);
+        var length = stream.Length;
+        _headIdentity = ReadHeadIdentity(stream);
+        var window = (long)TpsRules.TailReadBytes;
+        while (length > 0)
+        {
+            var start = Math.Max(0, length - window);
+            ResetReplay(start);
+            if (start > 0)
             {
-                TailWindowBytes = Math.Min(window, length);
+                stream.Position = start - 1;
+                _discardUntilNewline = stream.ReadByte() != '\n';
             }
+            ReadThrough(stream, length);
+            // A partial turn may have totals but no complete timing sample in the tail.
+            var tps = State.Tps;
+            var needsOlderTiming = tps.TurnId is not null && !tps.TurnItemsComplete
+                && tps.DisplayTps is null && window < MaximumTpsRecoveryBytes;
+            if (start == 0 || (State.HasCumulativeUsage && !needsOlderTiming))
+            {
+                break;
+            }
+            window = window > length / 2 ? length : window * 2;
+            TailWasExtended = true;
+        }
+        if (TailWasExtended)
+        {
+            TailWindowBytes = Math.Min(window, length);
         }
 
         _initialized = true;
+        return true;
     }
 
     public RolloutUpdateResult TryUpdate()

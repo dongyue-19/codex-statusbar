@@ -33,6 +33,19 @@ internal static partial class SelfTest
             Check("the eventual newline does not replay the record", reader.State.LineCount, 2L);
             Check("fragment polls do not reread bytes", reader.ParsedBytes, new FileInfo(path).Length);
 
+            // #2: duplicate pending bytes used to preserve the totals but also emit malformed-json.
+            File.AppendAllLines(path, [TokenCount(100, 0, 1)]);
+            reader.TryUpdate();
+            var next = Encoding.UTF8.GetBytes(TokenCount(200, 0, 1) + "\n");
+            AppendBytes(path, next.AsSpan(0, 40));
+            reader.TryUpdate();
+            Check("a split token_count keeps the previous input until complete", reader.State.InputTokens, 100L);
+            AppendBytes(path, next.AsSpan(40));
+            reader.TryUpdate();
+            Check("a split token_count updates the total", reader.State.TotalTokens, 201L);
+            Check("a split token_count is parsed exactly once", reader.State.LineCount, 4L);
+            Check("a valid split token_count has no malformed warning", reader.State.Warnings.Contains("malformed-json"), false);
+
             var appendStart = new FileInfo(path).Length;
             AppendBytes(path, "{\"type\":\"event_m"u8);
             reader.TryUpdate();
@@ -135,6 +148,35 @@ internal static partial class SelfTest
             monitor.PreferredThreadId = otherId;
             Check("an IPC switch still opens a root with a large header", monitor.Poll()?.OutputTokens ?? -1, 300L);
             Check("switching releases the previous reader's state", monitor.ActiveThreadId ?? "", otherId);
+
+            // #1: an IPC-selected Work root must load even with no SQLite row for its path.
+            const string workId = "work-desktop-123";
+            var workPath = Path.Combine(directory, workId + ".jsonl");
+            var workHeader = Header(workId).Replace("Codex Desktop", "codex_work_desktop");
+            File.WriteAllLines(workPath, [
+                workHeader, TaskStarted("work"), ItemCompleted("work", "Reasoning", 1000, 5000),
+                TokenCount(100, 0, 200)
+            ]);
+            monitor.PreferredThreadId = workId;
+            var work = monitor.Poll();
+            Check("Work switch uses the IPC route", work?.Source ?? "", "ipc");
+            Check("Work switch opens the matching rollout", work?.LogPath ?? "", workPath);
+            Check("Work switch loads the thread total", work?.TotalTokens ?? -1, 300L);
+            Check("Work switch restores throughput", work?.Tps, 50, 1e-9);
+            monitor.PreferredThreadId = rootId;
+            Check("switching back restores the original root", monitor.Poll()?.OutputTokens ?? -1, 220L);
+            monitor.PreferredThreadId = workId;
+            Check("returning to Work needs no restart", monitor.Poll()?.TotalTokens ?? -1, 300L);
+
+            var replacement = Path.Combine(directory, "worker.tmp");
+            File.WriteAllLines(replacement, [
+                Header(workId, child: true).Replace("Codex Desktop", "codex_work_desktop"),
+                workHeader, CountUsage(999, 99)
+            ]);
+            File.Move(replacement, workPath, overwrite: true);
+            Check("a replaced rollout cannot inject worker usage", monitor.Poll()?.OutputTokens == 999, false);
+            File.WriteAllLines(workPath, [workHeader, CountUsage(400, 100)]);
+            Check("a valid Work root can return at the same path", monitor.Poll()?.OutputTokens ?? -1, 400L);
 
             using var pin = new TokenLogMonitor(directory, Path.Combine(directory, "no-state.sqlite"))
             {

@@ -872,9 +872,7 @@ internal sealed class TokenLogMonitor : IDisposable
         {
             if (_reader.TryUpdate() is RolloutUpdateResult.NeedsReinitialize)
             {
-                _reader.Initialize();
-                RestoreReaderBaseline();
-                _cachedSignature = null;
+                InitializeReader(_reader);
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -908,10 +906,7 @@ internal sealed class TokenLogMonitor : IDisposable
 
         try
         {
-            _reader = new RolloutReader(path);
-            _reader.Initialize();
-            _readerPath = path;
-            RestoreReaderBaseline();
+            InitializeReader(new RolloutReader(path));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -920,9 +915,27 @@ internal sealed class TokenLogMonitor : IDisposable
         }
     }
 
-    private void RestoreReaderBaseline()
+    private void InitializeReader(RolloutReader reader)
     {
-        var reader = _reader!;
+        if (!reader.Initialize(IsForcedPin ? null : IsDesktopRootHeader))
+        {
+            // A rejected or missing replacement must not inherit the previous DB baseline.
+            if (!IsForcedPin)
+            {
+                SwitchActiveLog(null, null, "none");
+                _needsDiscovery = true;
+            }
+            else
+            {
+                _reader = null;
+                _readerPath = null;
+            }
+            return;
+        }
+
+        _reader = reader;
+        _readerPath = reader.Path;
+        _cachedSignature = null;
         if (reader.TailWasExtended)
         {
             reader.State.Warnings.Add($"tail-window-extended:{reader.TailWindowBytes / (1024 * 1024)}MB");
@@ -1082,27 +1095,29 @@ internal sealed class TokenLogMonitor : IDisposable
         try
         {
             using var stream = RolloutReader.OpenRollout(path);
-            return RolloutReader.ReadSessionHeader(stream, static payload =>
-            {
-                static string? Text(JsonElement obj, string key) =>
-                    obj.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
-                // The recovery scan must not pick a newer worker with an inherited Desktop originator.
-                var origin = Text(payload, "originator");
-                return (string.Equals(origin, "Codex Desktop", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(origin, "codex_work_desktop", StringComparison.OrdinalIgnoreCase))
-                    && Text(payload, "thread_source") != "subagent"
-                    && string.IsNullOrEmpty(Text(payload, "agent_path"))
-                    && string.IsNullOrEmpty(Text(payload, "agent_role"))
-                    && (!payload.TryGetProperty("source", out var source)
-                        || (source.ValueKind != JsonValueKind.Object || !source.TryGetProperty("subagent", out _))
-                            && (source.ValueKind != JsonValueKind.String || !source.ValueEquals("subagent"u8)));
-            }, forDiscovery: true);
+            return RolloutReader.ReadSessionHeader(stream, IsDesktopRootHeader, forDiscovery: true);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
             or JsonException)
         {
             return false;
         }
+    }
+
+    private static bool IsDesktopRootHeader(JsonElement payload)
+    {
+        static string? Text(JsonElement obj, string key) =>
+            obj.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        // The recovery scan must not pick a newer worker with an inherited Desktop originator.
+        var origin = Text(payload, "originator");
+        return (string.Equals(origin, "Codex Desktop", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(origin, "codex_work_desktop", StringComparison.OrdinalIgnoreCase))
+            && Text(payload, "thread_source") != "subagent"
+            && string.IsNullOrEmpty(Text(payload, "agent_path"))
+            && string.IsNullOrEmpty(Text(payload, "agent_role"))
+            && (!payload.TryGetProperty("source", out var source)
+                || (source.ValueKind != JsonValueKind.Object || !source.TryGetProperty("subagent", out _))
+                    && (source.ValueKind != JsonValueKind.String || !source.ValueEquals("subagent"u8)));
     }
 
     private void SwitchActiveLog(string? path, string? threadId, string source, StateThreadRecord? record = null)
