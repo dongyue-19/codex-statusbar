@@ -190,9 +190,14 @@ internal static partial class SelfTest
             CodexThemeSource.Parse(["appearanceTheme = \"solarized\""]), CodexThemeKind.Unknown);
         Check("Codex theme: a trailing comment is tolerated",
             CodexThemeSource.Parse(["appearanceTheme = \"light\"  # or dark"]), CodexThemeKind.Light);
-        Check("Codex theme: the real config file on this machine parses",
-            CodexThemeSource.Read(CodexThemeSource.DefaultConfigPath) != CodexThemeKind.Unknown,
-            true);
+        // A release self-test must also work before Desktop has written a theme preference.
+        WithRolloutTestDirectory(directory =>
+        {
+            var config = Path.Combine(directory, "config.toml");
+            Check("Codex theme: missing config falls back", CodexThemeSource.Read(config), CodexThemeKind.Unknown);
+            File.WriteAllLines(config, ["[desktop]", "appearanceTheme = \"light\""]);
+            Check("Codex theme: read the desktop preference from disk", CodexThemeSource.Read(config), CodexThemeKind.Light);
+        });
     }
 
     /// <summary>Folds the whole position suite into the default gate instead of duplicating it.</summary>

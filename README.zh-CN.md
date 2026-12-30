@@ -4,12 +4,10 @@
 
 ![CodexStatusbar 停靠在 Codex 输入框底栏、Context 指示器左侧](docs/images/docked-strip.png)
 
-<https://github.com/dongyue-19/codex-statusbar> · MIT 许可 · **v1.0.0-rc3**（release candidate，功能已冻结）
+<https://github.com/dongyue-19/codex-statusbar> · MIT 许可 · **[v1.0.0-rc4](https://github.com/dongyue-19/codex-statusbar/releases/tag/v1.0.0-rc4)**（候选版）
 
-**获取可执行文件：** 从 [最新 release](https://github.com/dongyue-19/codex-statusbar/releases) 下载
-`CodexStatusbar.exe` —— 自包含的 61 MB 单文件，不需要安装 .NET 运行时 —— 把它放到
-`start-monitor.bat` 旁边然后运行该脚本。exe 是 release 附件而不是提交进仓库的文件，因此仓库体积
-保持在源码量级。`release\` 里保留启动脚本、发布说明与所发布二进制的 SHA-256。
+从 [rc4 发布页](https://github.com/dongyue-19/codex-statusbar/releases/tag/v1.0.0-rc4) 下载 `CodexStatusbar.exe` 和 `SHA256.txt`。
+校验后双击 exe 即可运行，无需另装 .NET。升级时先从托盘退出旧版，再替换原文件。
 
 **自行构建：** `pwsh -File build.ps1`（需要 .NET 10 SDK）—— 见 §3。
 
@@ -235,14 +233,7 @@ cache_hit_rate = Σ cached_input_tokens / Σ input_tokens × 100%
 
 ### 从 release 安装
 
-从 <https://github.com/dongyue-19/codex-statusbar/releases> 下载 `CodexStatusbar.exe`，把它放在
-`start-monitor.bat` 旁边，然后：
-
-```
-start-monitor.bat
-```
-
-发布的构建是自包含的，因此不需要安装 .NET 运行时。先对照 `release\SHA256.txt` 校验下载：
+下载同一版本的 `CodexStatusbar.exe` 和 `SHA256.txt`。运行以下命令，将结果与校验文件中的值核对，确认一致后双击 exe。
 
 ```powershell
 Get-FileHash .\CodexStatusbar.exe -Algorithm SHA256
@@ -659,7 +650,7 @@ Codex 窗口，每次都把状态条的*真实*矩形与 `anchor + offset` 对�
   `input + cached + output`；input 为 0 时是 `Cache --`；`843 / 12.4K / 5.7M` 的边界；重叠时间窗
   合并为 `10000` ms 而不是 `11000`；一个 5000 ms 的 `CommandExecution` 不改变结果；两种载体；
   五个重复计数场景；九个锚点与 3×3 区域规则；25 次缩放循环后保存的偏移不被改动；显示钳制永不
-  写回；以及 `CodexThemeSource` 的 TOML 规则，包括针对本机真实 `config.toml` 的检查。
+  写回；以及 `CodexThemeSource` 的 TOML 规则，包括临时 `config.toml` 文件和缺失配置两种情况。
   停靠测试覆盖输入框焦点变化、圆环缺失和旧会话的定位结果延迟返回。
 * **`make_fixtures.py`** 写出 `fixtures\fixture-modern.jsonl` 与 `fixtures\fixture-legacy.jsonl`，
   并断言精确的期望值。TPS 固定装置（fixture）构造得让答案是精确的：Reasoning 4000 ms + AgentMessage

@@ -1,17 +1,20 @@
-# CodexStatusbar — 1.0.0-rc3
+# CodexStatusbar — 1.0.0-rc4
 
-Release candidate. **Feature-frozen**: no further functional change to the metrics, the token/cache
-arithmetic, IPC conversation binding, the UIA `ComposerContextLeft` positioning, the responsive
-strategy, typography/baseline/theme, the click-through behaviour, or the lifecycle.
+A read-only companion for Codex Desktop on Windows x64. It shows throughput, total tokens
+and cache hit rate alongside the Context usage indicator.
 
-A read-only, always-visible 3-metric status strip for the **official OpenAI Codex Desktop client on
-Windows**. It is a separate companion process: it does not patch, replace, inject into or hook the
-Codex binary. It reads data Codex already writes, and places one small overlay window next to
-Codex's own composer toolbar using public Win32 APIs.
+[Download the single-file executable](https://github.com/dongyue-19/codex-statusbar/releases/download/v1.0.0-rc4/CodexStatusbar.exe) · [SHA-256](SHA256.txt)
 
-```
-⚡ 158 tok/s · 2.6M tok · Cache 90%
-```
+To upgrade, exit the old copy from the tray, replace `CodexStatusbar.exe` in place and start it again.
+The existing settings are preserved.
+
+## What is new in rc4
+
+- **Work chats** now recover their own counters and speed when you switch conversations. Background workers are filtered out even after a log file is replaced. (#1, #4)
+- **Split writes** no longer trigger a false `malformed-json` warning. The reader streams large logs in 64 KiB chunks and groups repeated file notifications. (#2, #6)
+- **Throughput** includes estimated time spent generating tool arguments and excludes command execution. `≈` marks an estimate and `~` marks a held reading. Switching back to a long turn can now recover a speed sample. (#4)
+- **Docking** waits for a fresh Context indicator after a conversation switch. The strip stays hidden when the indicator is unavailable, including in manual mode. (#3)
+- **Self-test** works on a clean profile without a saved Codex theme.
 
 ---
 
@@ -120,16 +123,13 @@ TPS = 最近一次模型生成的 model throughput，
       基于官方 output token usage 和模型活动区间推导。
 ```
 
-`1000 × Σ(official output_tokens of the last turn's model responses) ÷ |union of that turn's
-Reasoning and AgentMessage item windows|`.
+Divide official output tokens by the combined duration in seconds of reasoning, assistant
+messages and generated tool arguments. Overlapping windows count once. Tool argument timing
+comes from rollout timestamps and can include transport or request latency. Command execution
+and tool output are excluded.
 
-- The numerator is always the official `output_tokens` from Codex — never a character count, never
-  `chars / 4`.
-- The denominator is the time the model actually spent emitting output: tool execution, user think
-  time, queue time and whole-turn wall clock are excluded by construction.
-- It is an **interval union**, not a sum: `[0s,5s]` + `[4s,10s]` is 10 s, not 11 s.
-- Shown as `~192 tok/s` while held across a tool call, `-- tok/s` when unmeasurable. Never estimated,
-  never `0`.
+The strip updates at usage boundaries. `≈` indicates estimated timing. When the last sample is
+held, `~` takes precedence. The strip shows `--` when no measurement is available.
 
 ### Total Token
 
@@ -159,7 +159,7 @@ Cache = 当前 conversation 累计 cached_input / input。
 ⚡ 158 tok/s · 2.6M tok · Cache 90%
 ```
 
-One line, always visible, no click. Defaults:
+The strip is visible when the chat exposes its Context indicator.
 
 | default | value |
 |---|---|
@@ -192,7 +192,7 @@ and `startWithWindows` / `startupConfigured`. Delete it to return to defaults. `
 
 ## 4. Start
 
-Double-click, or from a terminal:
+Double-click `CodexStatusbar.exe` or use the optional launcher.
 
 ```
 start-monitor.bat
@@ -213,7 +213,7 @@ self-contained, so no .NET runtime is needed. No administrator rights, and nothi
 
 | command | what it does |
 |---|---|
-| `--self-test [fixturesDir]` | drives the real parser, formatter, position calculator, settings serialiser, identity rule, lifecycle ladder and the position fast path; **296 checks** with the repository's fixtures, **268** on a bare exe (the fixture sections are skipped with a note). Exit 0 on success |
+| `--self-test [fixturesDir]` | drives the real parser, formatter, position calculator, settings serialiser, identity rule, lifecycle ladder and the position fast path; **396 checks** with the repository's fixtures, **368** on a bare exe (the fixture sections are skipped with a note). Exit 0 on success |
 | `--debug` | writes the metric block, the `[position]` block, the `[position-performance]` block, the `[lifecycle]` block and a timestamped event for every transition |
 | `--position-fast-debug` | implies `--debug` and summarises the position pipeline once a second instead of only when something changes |
 | `--background` / `--watch-codex` | the logon mode: tray only, no window |
@@ -245,7 +245,7 @@ budget for placement, and `Watcher state` / `Detection rule` / `Overlay` for the
 Codex update that changes its accessibility tree or its package identity shows up as a log line
 instead of a strip that mysteriously moved or vanished.
 
-### Measured cost
+### Historical measurements for rc2 and rc3
 
 | state | CPU (one core) | notes |
 |---|---|---|
@@ -279,11 +279,11 @@ the `Detections` heartbeat stays frozen for the whole attached sample.
 CodexStatusbar.exe --self-test
 ```
 
-Expected: `checks: 268   failures: 0` / `RESULT: PASS`, exit code 0 for the bare exe; 296 with the
+Expected: `checks: 368   failures: 0` / `RESULT: PASS`, exit code 0 for the bare exe and 396 with the
 repository's `fixtures\` directory. A fixtures path that does not exist is a failure and exits 1.
 
 ```
-Version:      1.0.0-rc3
+Version:      1.0.0-rc4
 EXE:          CodexStatusbar.exe
 SHA-256:      see SHA256.txt next to this file
 ```
@@ -295,8 +295,8 @@ anyway*). That is expected for a release candidate.
 
 ## 8. Known limitations
 
-- Fallback positioning levels (`uia-model`, `uia-composer`, `window-fallback`) use measured DIP
-  constants — graceful degradation, not equivalent to the UIA Context reference.
+- Hiding the Context indicator also hides the strip. This applies to manual positioning too.
+- When live routing is unavailable, the saved Desktop route can lag a conversation switch.
 - The `⚡` glyph depends on GDI+ font fallback.
 - `Ctrl+Alt+Shift+P` may already be taken by another application; the tray menu still works.
 - Process detection uses a 2 s poll while Codex is absent, because the unprivileged event-driven

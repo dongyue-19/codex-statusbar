@@ -1,17 +1,14 @@
 # CodexStatusbar
 
-<https://github.com/dongyue-19/codex-statusbar> · MIT licensed · **v1.0.0-rc3** (release candidate,
-feature-frozen)
+<https://github.com/dongyue-19/codex-statusbar> · MIT licensed · **[v1.0.0-rc4](https://github.com/dongyue-19/codex-statusbar/releases/tag/v1.0.0-rc4)** (release candidate)
 
 **English** · [简体中文](README.zh-CN.md)
 
 ![CodexStatusbar docked in Codex's composer toolbar, immediately left of the Context usage indicator](docs/images/docked-strip.png)
 
-**Get the binary:** download `CodexStatusbar.exe` from the
-[latest release](https://github.com/dongyue-19/codex-statusbar/releases) — a self-contained 61 MB
-single file, no .NET runtime needed — drop it next to `start-monitor.bat` and run that. The exe is
-a release asset rather than a committed file, so the repository stays small. `release\` keeps the
-launcher, the release notes and the SHA-256 of the shipped binary.
+Download `CodexStatusbar.exe` and `SHA256.txt` from the [rc4 release](https://github.com/dongyue-19/codex-statusbar/releases/tag/v1.0.0-rc4).
+Verify the hash, then double-click the exe. It bundles .NET. To upgrade, exit the old copy from the tray
+and replace the executable in place.
 
 **Build it yourself:** `pwsh -File build.ps1` (needs the .NET 10 SDK) — see §3.
 
@@ -263,15 +260,8 @@ one-off manual launch.
 
 ### From a release
 
-Download `CodexStatusbar.exe` from
-<https://github.com/dongyue-19/codex-statusbar/releases>, put it beside `start-monitor.bat`, then:
-
-```
-start-monitor.bat
-```
-
-The published build is self-contained, so no .NET runtime installation is needed. Verify the
-download against `release\SHA256.txt` first:
+Download `CodexStatusbar.exe` and `SHA256.txt` from the same release. Compare the hash below
+with the value in `SHA256.txt` before running the executable.
 
 ```powershell
 Get-FileHash .\CodexStatusbar.exe -Algorithm SHA256
@@ -714,7 +704,7 @@ maximises, restores and moves the Codex window and checks the strip's *real* rec
   a 5000 ms `CommandExecution` not changing the result; both carriers; five double-counting
   scenarios; the nine anchors and the 3×3 region rule; 25 resize cycles leaving the saved offset
   untouched; the display clamp never being written back; and the `CodexThemeSource` TOML rules
-  including the active `config.toml`. Docking checks cover focus changes, missing indicators
+  including missing and temporary `config.toml` files. Docking checks cover focus changes, missing indicators
   and late UI Automation results from previous threads.
 * **`make_fixtures.py`** writes `fixtures\fixture-modern.jsonl` and `fixtures\fixture-legacy.jsonl`
   and asserts exact expected values. The TPS fixture is built so the answer is exact: Reasoning

@@ -1,16 +1,11 @@
-CodexStatusbar 1.0.0-rc3 — SHA-256
+CodexStatusbar 1.0.0-rc4 — SHA-256
 ===================================
 
-  8915F44B1A228FB7DD185BABF8E1A1CF8ED0C97A1001EDD6A067C3CFC98D3F0B  CodexStatusbar.exe
+  710C97EAC0D07C49FF9F5BD2D86C15124D418DD5B3AC4B6AE6B3D34F9B11B1D7  CodexStatusbar.exe
 
-Size           : 64,320,805 bytes (61.3 MB)
-Binary version : 1.0.0-rc3
+Size           : 64,334,762 bytes (61.4 MiB)
+Binary version : 1.0.0-rc4
 Runtime        : self-contained win-x64 single file (no .NET runtime required)
 
-Self-test (run it yourself):
-
-  CodexStatusbar.exe --self-test                 -> 268 checks, 0 failures, exit 0
-  CodexStatusbar.exe --self-test fixtures        -> 296 checks, 0 failures, exit 0
-
-The bare form skips the two fixture-driven sections (the fixtures live in the repository)
-and says so; it still exits 0, because "the files are not beside this exe" is not a failure.
+  CodexStatusbar.exe --self-test                 -> 368 checks without fixtures, 0 failures
+  CodexStatusbar.exe --self-test fixtures        -> 396 checks with fixtures, 0 failures
